@@ -141,12 +141,39 @@ run('extractChessComGameId handles all URL variants', () => {
 
 run('extractLichessGameId accepts game URLs and rejects reserved routes', () => {
   assertEqual(extractLichessGameId('https://lichess.org/AbCd1234'), 'AbCd1234', '8-char id');
+  assertEqual(extractLichessGameId('https://lichess.org/AbCd1234EfGh'), 'AbCd1234', '12-char id');
   assertEqual(extractLichessGameId('https://lichess.org/AbCd1234/black#22'), 'AbCd1234', 'side+hash');
+  assertEqual(extractLichessGameId('https://lichess.org/AbCd1234/analysis'), 'AbCd1234', 'analysis suffix');
+  assertEqual(extractLichessGameId('https://lichess.org/game/AbCd1234'), 'AbCd1234', '/game/ prefix');
+  assertEqual(extractLichessGameId('https://lichess.org/import/AbCd1234'), 'AbCd1234', '/import/ prefix');
   assertEqual(extractLichessGameId('https://lichess.org/paste'), null, 'reject /paste');
   assertEqual(extractLichessGameId('https://lichess.org/training'), null, 'reject /training');
   assertEqual(extractLichessGameId('https://lichess.org/analysis'), null, 'reject /analysis');
   assertEqual(extractLichessGameId('https://lichess.org/login'), null, 'reject /login');
   assertEqual(extractLichessGameId('https://example.com/AbCd1234'), null, 'reject other host');
+});
+
+run('DOM advice-summary parser patterns match current Lichess layout', () => {
+  const sampleWhite = 'mohamedsalem88v 2Inaccuracies 3Mistakes 5Blunders 79Average centipawn loss 64% Accuracy 89% Opening 80% Middlegame 56% Endgame';
+  const sampleBlack = 'bhuts16 4 Inaccuracies 3 Mistakes 7 Blunders 94 Average centipawn loss 73% Accuracy 85% Opening 62% Middlegame 67% Endgame';
+  const pick = (text, re) => {
+    const m = text.match(re);
+    return m ? Number(m[1]) : null;
+  };
+  assertEqual(pick(sampleWhite, /(\d+)\s*Inaccurac/i), 2, 'white inaccuracies (no space)');
+  assertEqual(pick(sampleWhite, /(\d+)\s*Mistake/i), 3, 'white mistakes');
+  assertEqual(pick(sampleWhite, /(\d+)\s*Blunder/i), 5, 'white blunders');
+  assertEqual(pick(sampleWhite, /(\d+)\s*Average centipawn loss/i), 79, 'white acpl');
+  assertEqual(pick(sampleWhite, /(\d+(?:\.\d+)?)\s*%\s*Accuracy/i), 64, 'white accuracy');
+  assertEqual(pick(sampleWhite, /(\d+(?:\.\d+)?)\s*%\s*Opening/i), 89, 'white opening');
+  assertEqual(pick(sampleWhite, /(\d+(?:\.\d+)?)\s*%\s*Middlegame/i), 80, 'white middlegame');
+  assertEqual(pick(sampleWhite, /(\d+(?:\.\d+)?)\s*%\s*Endgame/i), 56, 'white endgame');
+
+  assertEqual(pick(sampleBlack, /(\d+)\s*Inaccurac/i), 4, 'black inaccuracies');
+  assertEqual(pick(sampleBlack, /(\d+)\s*Blunder/i), 7, 'black blunders');
+  assertEqual(pick(sampleBlack, /(\d+)\s*Average centipawn loss/i), 94, 'black acpl');
+  assertEqual(pick(sampleBlack, /(\d+(?:\.\d+)?)\s*%\s*Accuracy/i), 73, 'black accuracy');
+  assertEqual(pick(sampleBlack, /(\d+(?:\.\d+)?)\s*%\s*Endgame/i), 67, 'black endgame');
 });
 
 run('normalizeResult, detectUserColor, hashString', () => {

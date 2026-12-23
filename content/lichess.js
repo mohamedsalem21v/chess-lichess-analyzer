@@ -5,12 +5,30 @@
   if (window.__chessComLichessExtLoaded) return;
   window.__chessComLichessExtLoaded = true;
 
+  let activeMonitorJobId = null;
+  let monitorObserver = null;
+  let monitorInterval = null;
+  let lastReportedGameId = null;
+  let lastReportedSummaryHash = null;
+
   function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
+  function getCanonicalUrl() {
+    const canonical = document.querySelector('link[rel="canonical"]')?.getAttribute('href');
+    if (canonical) return canonical;
+    const ogUrl = document.querySelector('meta[property="og:url"]')?.getAttribute('content');
+    if (ogUrl) return ogUrl;
+    return null;
+  }
+
   function detectBotChallenge() {
-    if (document.querySelector('#challenge-form, .cf-turnstile, iframe[src*="turnstile"], iframe[src*="hcaptcha"], iframe[src*="recaptcha"]')) {
+    if (
+      document.querySelector(
+        '#challenge-form, .cf-turnstile, iframe[src*="turnstile"], iframe[src*="hcaptcha"], iframe[src*="recaptcha"]'
+      )
+    ) {
       return true;
     }
     const text = (document.body?.innerText || '').slice(0, 1200).toLowerCase();
@@ -38,7 +56,6 @@
       scope.querySelector('#form3-analyse');
     if (direct) return direct;
 
-    // Fallback: locate checkbox paired with a label mentioning computer analysis.
     const checkboxes = scope.querySelectorAll('input[type="checkbox"]');
     for (const cb of checkboxes) {
       const id = cb.id;
@@ -86,14 +103,272 @@
       document.querySelector('a.signin, a[href^="/login"]')
     );
     const bodyText = (document.querySelector('main')?.textContent || '').toLowerCase();
-    const mentionsLoginForAnalysis =
-      bodyText.includes('log in') && bodyText.includes('analysis');
-    return hasSignInLink || mentionsLoginForAnalysis;
+    return hasSignInLink || (bodyText.includes('log in') && bodyText.includes('analysis'));
   }
 
   function triggerValueEvents(el) {
     el.dispatchEvent(new Event('input', { bubbles: true }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+
+  function parseSideBlock(el) {
+    if (!el) return null;
+    const text = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+    if (!text) return null;
+
+    const pick = (re) => {
+      const m = text.match(re);
+      return m ? Number(m[1]) : null;
+    };
+
+    const inaccuracy = pick(/(\d+)\s*Inaccurac/i);
+    const mistake = pick(/(\d+)\s*Mistake/i);
+    const blunder = pick(/(\d+)\s*Blunder/i);
+    const acpl =
+      pick(/(\d+)\s*Average centipawn loss/i) ??
+      pick(/Average centipawn loss\s*:?\s*(\d+)/i) ??
+      pick(/ACPL\s*:?\s*(\d+)/i);
+    const accuracy =
+      pick(/(\d+(?:\.\d+)?)\s*%\s*Accuracy/i) ??
+      pick(/Accuracy\s*:?\s*(\d+(?:\.\d+)?)\s*%/i);
+
+    const opening =
+      pick(/(\d+(?:\.\d+)?)\s*%\s*Opening/i) ??
+      pick(/Opening\s*:?\s*(\d+(?:\.\d+)?)\s*%/i);
+    const middlegame =
+      pick(/(\d+(?:\.\d+)?)\s*%\s*Middlegame/i) ??
+      pick(/Middlegame\s*:?\s*(\d+(?:\.\d+)?)\s*%/i);
+    const endgame =
+      pick(/(\d+(?:\.\d+)?)\s*%\s*Endgame/i) ??
+      pick(/Endgame\s*:?\s*(\d+(?:\.\d+)?)\s*%/i);
+
+    if (
+      acpl == null &&
+      accuracy == null &&
+      blunder == null &&
+      mistake == null &&
+      inaccuracy == null
+    ) {
+      return null;
+    }
+
+    const playerEl = el.querySelector(
+      '.advice-summary__player, .user-link, .player, strong, a'
+    );
+    const rawName = (playerEl?.textContent || '').trim();
+    const name = rawName && rawName.length <= 40 ? rawName : null;
+
+    const phaseAccuracy =
+      opening != null || middlegame != null || endgame != null
+        ? { opening, middlegame, endgame }
+        : null;
+
+    return {
+      name,
+      accuracy,
+      acpl,
+      inaccuracy: inaccuracy ?? 0,
+      mistake: mistake ?? 0,
+      blunder: blunder ?? 0,
+      phaseAccuracy,
+    };
+  }
+
+  /**
+   * Scrape Lichess's `.advice-summary` panel accurately (supports current layout without .white/.black classes).
+   */
+  function extractDomSummary() {
+    const summaryEl =
+      document.querySelector('.advice-summary') ||
+      document.querySelector('.game-analysis .advice-summary') ||
+      document.querySelector('.analyse__underboard .advice-summary');
+
+    let white = null;
+    let black = null;
+
+    if (summaryEl) {
+      // Lichess renders two `.advice-summary__side` containers: index 0 = White, index 1 = Black.
+      const sides = Array.from(summaryEl.querySelectorAll('.advice-summary__side'));
+      if (sides.length >= 2) {
+        white = parseSideBlock(sides[0]);
+        black = parseSideBlock(sides[1]);
+      } else {
+        // Explicit color class/attribute fallbacks.
+        white = parseSideBlock(
+          summaryEl.querySelector('.white, [data-color="white"]')
+        );
+        black = parseSideBlock(
+          summaryEl.querySelector('.black, [data-color="black"]')
+        );
+      }
+
+      // Check sibling layout where each player has a `.advice-summary__player` header and adjacent table.
+      if (!white && !black) {
+        const tables = Array.from(summaryEl.querySelectorAll('table'));
+        if (tables.length >= 2) {
+          white = parseSideBlock(tables[0].parentElement || tables[0]);
+          black = parseSideBlock(tables[1].parentElement || tables[1]);
+        }
+      }
+
+      // Last-resort text scan on full `.advice-summary` matching "White's / Black's" blocks.
+      if (!white && !black) {
+        const fullText = (summaryEl.innerText || summaryEl.textContent || '').replace(/\s+/g, ' ').trim();
+        const matches = Array.from(
+          fullText.matchAll(
+            /([A-Za-z0-9_.-]{2,32})?\s*(\d+)\s*Inaccurac\w*\s*(\d+)\s*Mistake\w*\s*(\d+)\s*Blunder\w*\s*(\d+)\s*Average centipawn loss(?:\s*(\d+(?:\.\d+)?)\s*%\s*Accuracy)?(?:\s*(\d+(?:\.\d+)?)\s*%\s*Opening)?(?:\s*(\d+(?:\.\d+)?)\s*%\s*Middlegame)?(?:\s*(\d+(?:\.\d+)?)\s*%\s*Endgame)?/gi
+          )
+        );
+        if (matches.length >= 2) {
+          const toSide = (m) => ({
+            name: m[1] || null,
+            inaccuracy: Number(m[2]),
+            mistake: Number(m[3]),
+            blunder: Number(m[4]),
+            acpl: Number(m[5]),
+            accuracy: m[6] != null ? Number(m[6]) : null,
+            phaseAccuracy:
+              m[7] != null || m[8] != null || m[9] != null
+                ? {
+                    opening: m[7] != null ? Number(m[7]) : null,
+                    middlegame: m[8] != null ? Number(m[8]) : null,
+                    endgame: m[9] != null ? Number(m[9]) : null,
+                  }
+                : null,
+          });
+          white = toSide(matches[0]);
+          black = toSide(matches[1]);
+        }
+      }
+    }
+
+    if (!white && !black) return null;
+
+    const openingEl = document.querySelector(
+      '.opening-name, .analyse__underboard .opening, .game__meta__infos .opening'
+    );
+    const openingText = openingEl?.textContent?.trim() || '';
+    let opening = null;
+    if (openingText) {
+      const m = openingText.match(/^([A-E]\d{2})\s+(.+)$/);
+      opening = m ? { eco: m[1], name: m[2] } : { eco: '', name: openingText };
+    }
+
+    return { white, black, opening };
+  }
+
+  function detectRequestButtonState() {
+    const buttons = Array.from(
+      document.querySelectorAll('button, input[type="submit"], a.button')
+    );
+    const requestBtn = buttons.find((el) =>
+      /request a computer analysis/i.test((el.textContent || el.value || '').trim())
+    );
+    if (!requestBtn) return null;
+    const loggedOut = Boolean(document.querySelector('a.signin, a[href^="/login"]'));
+    return loggedOut ? 'needs_login' : 'not_requested';
+  }
+
+  function extractGameIdFromPage() {
+    const candidates = [location.href, getCanonicalUrl()].filter(Boolean);
+    const reserved = new Set([
+      'paste', 'import', 'login', 'logout', 'signup', 'analysis', 'training',
+      'study', 'player', 'games', 'account', 'api', 'forum', 'tv', 'swiss',
+      'tournament', 'team', 'inbox', 'coach', 'blog', 'learn', 'practice',
+      'features', 'about', 'puzzle', 'puzzles', 'opening', 'openings',
+    ]);
+    for (const urlStr of candidates) {
+      try {
+        const parsed = new URL(urlStr);
+        if (!/(^|\.)lichess\.org$/i.test(parsed.hostname)) continue;
+        const parts = parsed.pathname.split('/').filter(Boolean);
+        if (parts.length === 0) continue;
+        if ((parts[0] === 'game' || parts[0] === 'import') && parts[1]) {
+          const m = parts[1].match(/^([A-Za-z0-9]{8})(?:[A-Za-z0-9]{4})?$/);
+          if (m) return m[1];
+        }
+        if (reserved.has(parts[0].toLowerCase())) continue;
+        const m = parts[0].match(/^([A-Za-z0-9]{8})(?:[A-Za-z0-9]{4})?$/);
+        if (m) return m[1];
+      } catch {
+        // Ignore invalid URL.
+      }
+    }
+    return null;
+  }
+
+  function reportCurrentState(jobId, forceSummary = false) {
+    if (!jobId) return;
+    const gameId = extractGameIdFromPage();
+    if (gameId && gameId !== lastReportedGameId) {
+      lastReportedGameId = gameId;
+      chrome.runtime.sendMessage({
+        type: 'LICHESS_GAME_DETECTED',
+        jobId,
+        lichessGameId: gameId,
+        lichessUrl: `https://lichess.org/${gameId}`,
+      }).catch(() => {});
+    }
+
+    const summary = extractDomSummary();
+    if (summary) {
+      const hash = JSON.stringify(summary);
+      if (forceSummary || hash !== lastReportedSummaryHash) {
+        lastReportedSummaryHash = hash;
+        chrome.runtime.sendMessage({
+          type: 'LICHESS_DOM_SUMMARY',
+          jobId,
+          url: location.href,
+          canonicalUrl: getCanonicalUrl(),
+          lichessGameId: gameId,
+          summary,
+        }).catch(() => {});
+      }
+      return;
+    }
+
+    const reqState = detectRequestButtonState();
+    if (reqState) {
+      chrome.runtime.sendMessage({
+        type: 'LICHESS_REQUEST_STATUS',
+        jobId,
+        status: reqState,
+        message:
+          reqState === 'not_requested'
+            ? 'Open the Lichess tab and click "Request a computer analysis".'
+            : undefined,
+      }).catch(() => {});
+    }
+  }
+
+  function startMonitoring(jobId) {
+    if (!jobId) return;
+    activeMonitorJobId = jobId;
+    if (monitorObserver) monitorObserver.disconnect();
+    if (monitorInterval) clearInterval(monitorInterval);
+
+    reportCurrentState(jobId);
+
+    monitorObserver = new MutationObserver(() => {
+      if (activeMonitorJobId) reportCurrentState(activeMonitorJobId);
+    });
+    if (document.body) {
+      monitorObserver.observe(document.body, { childList: true, subtree: true });
+    }
+
+    const startedAt = Date.now();
+    monitorInterval = setInterval(() => {
+      if (!activeMonitorJobId || Date.now() - startedAt > 180000) {
+        clearInterval(monitorInterval);
+        monitorInterval = null;
+        if (monitorObserver) {
+          monitorObserver.disconnect();
+          monitorObserver = null;
+        }
+        return;
+      }
+      reportCurrentState(activeMonitorJobId);
+    }, 1500);
   }
 
   async function handlePasteSubmission(instruction) {
@@ -109,9 +384,8 @@
       return;
     }
 
-    // Wait briefly for the /paste form to render.
     let textarea = null;
-    for (let i = 0; i < 16; i += 1) {
+    for (let i = 0; i < 20; i += 1) {
       textarea = findPgnTextarea();
       if (textarea) break;
       await sleep(250);
@@ -127,10 +401,12 @@
       return;
     }
 
-    const form = textarea.closest('form') || document.querySelector('form[action="/import"]') || document.querySelector('main form');
+    const form =
+      textarea.closest('form') ||
+      document.querySelector('form[action="/import"]') ||
+      document.querySelector('main form');
     const analyseCheckbox = findAnalyseCheckbox(form);
 
-    // Server-side computer analysis on Lichess requires being signed in.
     if ((!analyseCheckbox || analyseCheckbox.disabled) && !allowAnonymous) {
       const msg = isLoggedOutPastePage()
         ? 'Sign in to Lichess (free) to enable server computer analysis, or import anyway for local browser Stockfish.'
@@ -144,27 +420,22 @@
       return;
     }
 
-    // Fill PGN using the native value setter for compatibility.
     const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
-    if (setter) {
-      setter.call(textarea, pgn);
-    } else {
-      textarea.value = pgn;
-    }
+    if (setter) setter.call(textarea, pgn);
+    else textarea.value = pgn;
     triggerValueEvents(textarea);
 
-    // Enable "Request a computer analysis" checkbox when available.
-    if (analyseCheckbox && !analyseCheckbox.disabled) {
-      if (!analyseCheckbox.checked) {
-        analyseCheckbox.checked = true;
-        triggerValueEvents(analyseCheckbox);
-      }
+    if (analyseCheckbox && !analyseCheckbox.disabled && !analyseCheckbox.checked) {
+      analyseCheckbox.checked = true;
+      triggerValueEvents(analyseCheckbox);
     }
 
     const submitBtn = findSubmitButton(form);
     await chrome.runtime.sendMessage({ type: 'LICHESS_PASTE_SUBMITTED', jobId });
 
-    // Submit the form cleanly.
+    // Start watching for SPA/in-page redirects or errors immediately.
+    startMonitoring(jobId);
+
     if (form && typeof form.requestSubmit === 'function') {
       try {
         form.requestSubmit(submitBtn || undefined);
@@ -186,8 +457,8 @@
       return;
     }
 
-    // If Lichess rejects the PGN and keeps us on /paste or /import, surface the error message.
-    await sleep(3000);
+    // If Lichess rejects the PGN and keeps us on /paste or /import, surface the error text.
+    await sleep(3500);
     if (location.pathname.startsWith('/paste') || location.pathname.startsWith('/import')) {
       const errText = readFormErrorText(form);
       if (errText) {
@@ -201,120 +472,46 @@
     }
   }
 
-  function extractDomSummary() {
-    const summaryEl =
-      document.querySelector('.advice-summary') ||
-      document.querySelector('.game-analysis') ||
-      document.querySelector('.analyse__underboard');
-    if (!summaryEl) return null;
-
-    const parseSide = (sideKey) => {
-      const col =
-        summaryEl.querySelector(`.advice-summary__side.${sideKey}`) ||
-        summaryEl.querySelector(`.advice-summary__player[data-color="${sideKey}"]`) ||
-        summaryEl.querySelector(`table.${sideKey}`) ||
-        summaryEl.querySelector(`.${sideKey}`);
-      if (!col) return null;
-
-      const text = col.innerText || col.textContent || '';
-      const pick = (re) => {
-        const m = text.match(re);
-        return m ? Number(m[1]) : null;
-      };
-
-      const acpl = pick(/(\d+)\s*Average centipawn loss/i) ?? pick(/ACPL\s*:?\s*(\d+)/i);
-      const accuracy = pick(/(\d+(?:\.\d+)?)\s*%\s*Accuracy/i) ?? pick(/Accuracy\s*:?\s*(\d+(?:\.\d+)?)\s*%/i);
-      const inaccuracy = pick(/(\d+)\s*Inaccurac/i);
-      const mistake = pick(/(\d+)\s*Mistake/i);
-      const blunder = pick(/(\d+)\s*Blunder/i);
-
-      if (acpl == null && accuracy == null && blunder == null && mistake == null && inaccuracy == null) {
-        return null;
-      }
-
-      return {
-        accuracy,
-        acpl,
-        inaccuracy: inaccuracy ?? 0,
-        mistake: mistake ?? 0,
-        blunder: blunder ?? 0,
-      };
-    };
-
-    const white = parseSide('white');
-    const black = parseSide('black');
-    if (!white && !black) return null;
-
-    const openingEl = document.querySelector('.opening-name, .analyse__underboard .opening');
-    const openingText = openingEl?.textContent?.trim() || '';
-    let opening = null;
-    if (openingText) {
-      const m = openingText.match(/^([A-E]\d{2})\s+(.+)$/);
-      opening = m ? { eco: m[1], name: m[2] } : { eco: '', name: openingText };
-    }
-
-    return { white, black, opening };
-  }
-
-  function inspectGameAnalysisState(jobId) {
-    // Check if the imported game is waiting for a manual "Request a computer analysis" click.
-    const buttons = Array.from(document.querySelectorAll('button, input[type="submit"], a.button'));
-    const requestBtn = buttons.find((el) =>
-      /request a computer analysis/i.test((el.textContent || el.value || '').trim())
-    );
-    if (requestBtn) {
-      const loggedOut = Boolean(document.querySelector('a.signin, a[href^="/login"]'));
-      if (loggedOut) {
-        chrome.runtime.sendMessage({
-          type: 'LICHESS_REQUEST_STATUS',
-          jobId,
-          status: 'needs_login',
-        });
-      } else {
-        chrome.runtime.sendMessage({
-          type: 'LICHESS_REQUEST_STATUS',
-          jobId,
-          status: 'not_requested',
-          message: 'Open the Lichess tab and click "Request a computer analysis".',
-        });
-      }
-      return;
-    }
-
-    // Check if Lichess already rendered analysis summary in the DOM.
-    const summary = extractDomSummary();
-    if (summary) {
-      chrome.runtime.sendMessage({
-        type: 'LICHESS_DOM_SUMMARY',
-        jobId,
-        summary,
-      });
-    }
-  }
-
-  // Listen for on-demand DOM checks from background worker.
-  chrome.runtime.onMessage.addListener((msg) => {
-    if (msg?.type === 'CHECK_ANALYSIS_DOM' && msg.jobId) {
+  // Answer on-demand inspection queries from background worker.
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg?.type === 'CHECK_ANALYSIS_DOM') {
+      const gameId = extractGameIdFromPage();
       const summary = extractDomSummary();
-      if (summary) {
-        chrome.runtime.sendMessage({
-          type: 'LICHESS_DOM_SUMMARY',
-          jobId: msg.jobId,
-          summary,
-        });
+      const requestState = detectRequestButtonState();
+      if (msg.jobId) {
+        activeMonitorJobId = msg.jobId;
+        if (summary) {
+          lastReportedSummaryHash = JSON.stringify(summary);
+        }
       }
+      sendResponse({
+        ok: true,
+        url: location.href,
+        canonicalUrl: getCanonicalUrl(),
+        lichessGameId: gameId,
+        summary,
+        requestState,
+      });
+      return false;
     }
   });
 
   // On load, check whether THIS tab belongs to an extension-initiated job.
-  chrome.runtime.sendMessage({ type: 'LICHESS_CHECK_TAB' }, (res) => {
-    if (chrome.runtime.lastError || !res || res.action === 'IDLE') {
-      return;
+  chrome.runtime.sendMessage(
+    {
+      type: 'LICHESS_CHECK_TAB',
+      url: location.href,
+      canonicalUrl: getCanonicalUrl(),
+    },
+    (res) => {
+      if (chrome.runtime.lastError || !res || res.action === 'IDLE') {
+        return;
+      }
+      if (res.action === 'SUBMIT_PASTE') {
+        handlePasteSubmission(res);
+      } else if (res.action === 'MONITOR_GAME' || res.action === 'WAIT') {
+        startMonitoring(res.jobId);
+      }
     }
-    if (res.action === 'SUBMIT_PASTE') {
-      handlePasteSubmission(res);
-    } else if (res.action === 'MONITOR_GAME') {
-      setTimeout(() => inspectGameAnalysisState(res.jobId), 2000);
-    }
-  });
+  );
 })();

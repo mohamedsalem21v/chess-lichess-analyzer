@@ -162,6 +162,18 @@ function buildPlayerCard(side, color, isYou) {
       el('span', { className: 'chip mistake', textContent: `${side.mistake ?? 0}?` }),
       el('span', { className: 'chip blunder', textContent: `${side.blunder ?? 0}??` }),
     ]),
+    side.phaseAccuracy
+      ? el('div', {
+          className: 'phase-row',
+          textContent: [
+            side.phaseAccuracy.opening != null ? `Opn ${side.phaseAccuracy.opening}%` : null,
+            side.phaseAccuracy.middlegame != null ? `Mid ${side.phaseAccuracy.middlegame}%` : null,
+            side.phaseAccuracy.endgame != null ? `End ${side.phaseAccuracy.endgame}%` : null,
+          ]
+            .filter(Boolean)
+            .join(' · '),
+        })
+      : null,
   ]);
 }
 
@@ -204,6 +216,19 @@ function renderLatest() {
             className: 'btn primary',
             textContent: 'Focus Lichess Tab',
             onClick: () => chrome.runtime.sendMessage({ type: 'FOCUS_JOB_TAB', jobId: job.jobId }),
+          }),
+          el('button', {
+            className: 'btn',
+            textContent: 'Refresh',
+            title: 'Check Lichess tab for completed analysis now',
+            onClick: async () => {
+              const res = await chrome.runtime.sendMessage({
+                type: 'REFRESH_JOB_TAB',
+                jobId: job.jobId,
+              });
+              showToast(res?.found ? 'Checked Lichess tab' : 'Still waiting on Lichess tab');
+              await loadState();
+            },
           }),
           el('button', {
             className: 'btn',

@@ -891,6 +891,14 @@
     .chip.inacc { background: rgba(86, 180, 233, 0.18); color: #7dd3fc; }
     .chip.mistake { background: rgba(245, 158, 11, 0.18); color: #fcd34d; }
     .chip.blunder { background: rgba(239, 68, 68, 0.22); color: #fca5a5; }
+    .phase-row {
+      margin-top: 2px;
+      font-size: 9.8px;
+      color: #9ba7b4;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
     .chart-wrap {
       background: rgba(11, 14, 19, 0.72);
       border: 1px solid rgba(255, 255, 255, 0.07);
@@ -1217,6 +1225,18 @@
         el('span', { className: 'chip mistake', title: 'Mistakes', textContent: `${side.mistake ?? 0}?` }),
         el('span', { className: 'chip blunder', title: 'Blunders', textContent: `${side.blunder ?? 0}??` }),
       ]),
+      side.phaseAccuracy
+        ? el('div', {
+            className: 'phase-row',
+            textContent: [
+              side.phaseAccuracy.opening != null ? `Opn ${side.phaseAccuracy.opening}%` : null,
+              side.phaseAccuracy.middlegame != null ? `Mid ${side.phaseAccuracy.middlegame}%` : null,
+              side.phaseAccuracy.endgame != null ? `End ${side.phaseAccuracy.endgame}%` : null,
+            ]
+              .filter(Boolean)
+              .join(' · '),
+          })
+        : null,
     ]);
   }
 
@@ -1375,6 +1395,14 @@
             className: 'btn',
             textContent: 'View Lichess Tab',
             onClick: () => chrome.runtime.sendMessage({ type: 'FOCUS_JOB_TAB', jobId: job.jobId }),
+          })
+        );
+        actions.appendChild(
+          el('button', {
+            className: 'btn small',
+            textContent: '↻',
+            title: 'Check Lichess tab now',
+            onClick: () => chrome.runtime.sendMessage({ type: 'REFRESH_JOB_TAB', jobId: job.jobId }),
           })
         );
         actions.appendChild(

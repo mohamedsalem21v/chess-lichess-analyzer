@@ -35,8 +35,9 @@ const MAX_HISTORY = 25;
 const MAX_JOBS_STORED = 20;
 const ACTIVE_STATUSES = new Set(['opening_paste', 'submitting', 'waiting_redirect', 'analyzing']);
 
-// Active in-memory poll tokens to avoid duplicate polling loops for the same job.
+// Active in-memory poll tokens to avoid duplicate polling/redirect loops for the same job.
 const activePolls = new Map();
+const activeRedirectWatchers = new Map();
 
 async function getStore() {
   const data = await chrome.storage.local.get(Object.values(STORAGE_KEYS));
@@ -417,6 +418,165 @@ async function finalizeCompletedJob(jobId, result) {
   return updatedJob;
 }
 
+function namesMatch(a, b) {
+  if (!a || !b) return false;
+  return String(a).trim().toLowerCase() === String(b).trim().toLowerCase();
+}
+
+function mergeSideWithDom(apiSide, domSide) {
+  if (!domSide) return apiSide;
+  return {
+    ...apiSide,
+    accuracy: apiSide.accuracy ?? domSide.accuracy ?? null,
+    acpl: apiSide.acpl ?? domSide.acpl ?? null,
+    inaccuracy: apiSide.inaccuracy ?? domSide.inaccuracy ?? 0,
+    mistake: apiSide.mistake ?? domSide.mistake ?? 0,
+    blunder: apiSide.blunder ?? domSide.blunder ?? 0,
+    phaseAccuracy: domSide.phaseAccuracy || apiSide.phaseAccuracy || null,
+  };
+}
+
+function alignDomSides(domSummary, whiteExpected, blackExpected) {
+  let w = domSummary?.white || null;
+  let b = domSummary?.black || null;
+  if (
+    w && b && w.name && b.name && whiteExpected && blackExpected &&
+    namesMatch(w.name, blackExpected) && namesMatch(b.name, whiteExpected)
+  ) {
+    const tmp = w;
+    w = b;
+    b = tmp;
+  }
+  return { white: w, black: b };
+}
+
+function mergeDomSummaryIntoResult(result, domSummary, job) {
+  if (!result || !domSummary) return result;
+  const aligned = alignDomSides(
+    domSummary,
+    result.players.white.name || job?.players?.white,
+    result.players.black.name || job?.players?.black
+  );
+  return {
+    ...result,
+    opening: result.opening || domSummary.opening || null,
+    players: {
+      white: mergeSideWithDom(result.players.white, aligned.white),
+      black: mergeSideWithDom(result.players.black, aligned.black),
+    },
+  };
+}
+
+function buildResultFromDomSummary(job, domSummary, explicitGameId = null) {
+  const headers = parsePgnHeaders(job.pgn || '');
+  const expectedWhite = job.players?.white || headers.White || 'White';
+  const expectedBlack = job.players?.black || headers.Black || 'Black';
+  const aligned = alignDomSides(domSummary, expectedWhite, expectedBlack);
+  const gameId = explicitGameId || job.lichessGameId || null;
+
+  return {
+    lichessGameId: gameId,
+    lichessUrl: gameId ? `https://lichess.org/${gameId}` : job.lichessUrl || null,
+    opening: domSummary.opening || (headers.Opening ? { eco: headers.ECO || '', name: headers.Opening } : null),
+    result: headers.Result || '*',
+    status: null,
+    speed: null,
+    players: {
+      white: {
+        name: expectedWhite !== 'White' ? expectedWhite : (aligned.white?.name || 'White'),
+        rating: job.players?.whiteElo ?? (headers.WhiteElo ? Number(headers.WhiteElo) || null : null),
+        accuracy: aligned.white?.accuracy ?? null,
+        acpl: aligned.white?.acpl ?? null,
+        inaccuracy: aligned.white?.inaccuracy ?? 0,
+        mistake: aligned.white?.mistake ?? 0,
+        blunder: aligned.white?.blunder ?? 0,
+        phaseAccuracy: aligned.white?.phaseAccuracy || null,
+      },
+      black: {
+        name: expectedBlack !== 'Black' ? expectedBlack : (aligned.black?.name || 'Black'),
+        rating: job.players?.blackElo ?? (headers.BlackElo ? Number(headers.BlackElo) || null : null),
+        accuracy: aligned.black?.accuracy ?? null,
+        acpl: aligned.black?.acpl ?? null,
+        inaccuracy: aligned.black?.inaccuracy ?? 0,
+        mistake: aligned.black?.mistake ?? 0,
+        blunder: aligned.black?.blunder ?? 0,
+        phaseAccuracy: aligned.black?.phaseAccuracy || null,
+      },
+    },
+    evalSeries: [],
+    keyMoments: [],
+    totalMoves: 0,
+    analyzedPlies: 0,
+    hasAnalysis: true,
+    metricsSource: 'lichess_dom',
+  };
+}
+
+/**
+ * Try fetching a Lichess game's analysis from official API export, web export, _ids NDJSON, and PGN.
+ */
+async function tryFetchLichessResultOnce(gameId, pgn) {
+  if (!gameId) return { result: null, rateLimited: false };
+
+  // 1a. Official API JSON export.
+  const apiUrl = `https://lichess.org/api/game/export/${encodeURIComponent(gameId)}?evals=true&accuracy=true&opening=true&clocks=true`;
+  const apiRes = await fetchJsonWithTimeout(apiUrl, { Accept: 'application/json' });
+  if (apiRes.status === 429) return { result: null, rateLimited: true };
+  if (apiRes.ok && apiRes.data && isLichessAnalysisComplete(apiRes.data)) {
+    const parsed = parseLichessGameJson(apiRes.data, pgn);
+    if (parsed && parsed.hasAnalysis) return { result: parsed, rateLimited: false };
+  }
+
+  // 1b. Web export route with JSON Accept header.
+  const webUrl = `https://lichess.org/game/export/${encodeURIComponent(gameId)}?evals=true&accuracy=true&opening=true&clocks=true&pgnInJson=true`;
+  const webRes = await fetchJsonWithTimeout(webUrl, { Accept: 'application/json' });
+  if (webRes.status === 429) return { result: null, rateLimited: true };
+  if (webRes.ok && webRes.data && isLichessAnalysisComplete(webRes.data)) {
+    const parsed = parseLichessGameJson(webRes.data, pgn);
+    if (parsed && parsed.hasAnalysis) return { result: parsed, rateLimited: false };
+  }
+
+  // 2. _ids NDJSON batch export (works well for imported games).
+  const idsUrl = 'https://lichess.org/api/games/export/_ids?evals=true&accuracy=true&opening=true&clocks=true';
+  const ndjsonRes = await fetchTextWithTimeout(idsUrl, {
+    method: 'POST',
+    headers: {
+      Accept: 'application/x-ndjson',
+      'Content-Type': 'text/plain',
+    },
+    body: gameId,
+  });
+  if (ndjsonRes.status === 429) return { result: null, rateLimited: true };
+  if (ndjsonRes.ok && ndjsonRes.text.trim()) {
+    try {
+      const firstLine = ndjsonRes.text.trim().split('\n')[0];
+      const obj = JSON.parse(firstLine);
+      if (isLichessAnalysisComplete(obj)) {
+        const parsed = parseLichessGameJson(obj, pgn);
+        if (parsed && parsed.hasAnalysis) return { result: parsed, rateLimited: false };
+      }
+    } catch {
+      // Ignore NDJSON parse issues.
+    }
+  }
+
+  // 3. PGN export with inline [%eval] comments.
+  const pgnUrl = `https://lichess.org/game/export/${encodeURIComponent(gameId)}?evals=true&clocks=true&opening=true`;
+  const pgnRes = await fetchTextWithTimeout(pgnUrl, {
+    headers: { Accept: 'application/x-chess-pgn, text/plain' },
+  });
+  if (pgnRes.status === 429) return { result: null, rateLimited: true };
+  if (pgnRes.ok && pgnRes.text.includes('[%eval')) {
+    const parsedPgn = parseLichessAnnotatedPgn(pgnRes.text, {
+      lichessGameId: gameId,
+      lichessUrl: `https://lichess.org/${gameId}`,
+    });
+    if (parsedPgn && parsedPgn.hasAnalysis) return { result: parsedPgn, rateLimited: false };
+  }
+
+  return { result: null, rateLimited: false };
+}
+
 /**
  * Poll Lichess export API (JSON, _ids NDJSON, and annotated PGN fallbacks) until analysis completes.
  */
@@ -438,88 +598,48 @@ async function pollLichessAnalysis(jobId) {
       }
 
       const gameId = job.lichessGameId;
+      const fetched = await tryFetchLichessResultOnce(gameId, job.pgn);
 
-      // Strategy 1: Standard single-game JSON export.
-      const singleUrl = `https://lichess.org/game/export/${encodeURIComponent(gameId)}?evals=true&accuracy=true&opening=true&clocks=true`;
-      const singleRes = await fetchJsonWithTimeout(singleUrl, { Accept: 'application/json' });
-
-      if (singleRes.ok && singleRes.data && isLichessAnalysisComplete(singleRes.data)) {
-        const parsed = parseLichessGameJson(singleRes.data, job.pgn);
-        if (parsed && parsed.hasAnalysis) {
-          await finalizeCompletedJob(jobId, parsed);
-          break;
-        }
+      if (fetched.result) {
+        const enriched = job.pendingDomSummary
+          ? mergeDomSummaryIntoResult(fetched.result, job.pendingDomSummary, job)
+          : fetched.result;
+        await finalizeCompletedJob(jobId, enriched);
+        break;
       }
 
-      // If single-game export returned 429 Too Many Requests, back off longer.
-      if (singleRes.status === 429) {
+      if (fetched.rateLimited) {
         await updateJob(jobId, { statusMessage: 'Rate limited by Lichess — backing off...' });
         await sleep(12000);
         continue;
       }
 
-      // Strategy 2 (every 2nd attempt): _ids NDJSON export (handles imported games if single export lags).
-      if (attempt % 2 === 0) {
-        const idsUrl = 'https://lichess.org/api/games/export/_ids?evals=true&accuracy=true&opening=true&clocks=true';
-        const ndjsonRes = await fetchTextWithTimeout(idsUrl, {
-          method: 'POST',
-          headers: {
-            Accept: 'application/x-ndjson',
-            'Content-Type': 'text/plain',
-          },
-          body: gameId,
-        });
-        if (ndjsonRes.ok && ndjsonRes.text.trim()) {
-          try {
-            const firstLine = ndjsonRes.text.trim().split('\n')[0];
-            const obj = JSON.parse(firstLine);
-            if (isLichessAnalysisComplete(obj)) {
-              const parsed = parseLichessGameJson(obj, job.pgn);
-              if (parsed && parsed.hasAnalysis) {
-                await finalizeCompletedJob(jobId, parsed);
-                break;
-              }
-            }
-          } catch {
-            // Ignore NDJSON parse issues and fall through.
-          }
-        }
-      }
-
-      // Strategy 3 (every 3rd attempt): PGN export with inline [%eval] comments.
-      if (attempt >= 3 && attempt % 3 === 0) {
-        const pgnUrl = `https://lichess.org/game/export/${encodeURIComponent(gameId)}?evals=true&clocks=true&opening=true`;
-        const pgnRes = await fetchTextWithTimeout(pgnUrl, {
-          headers: { Accept: 'application/x-chess-pgn, text/plain' },
-        });
-        if (pgnRes.ok && pgnRes.text.includes('[%eval')) {
-          const parsedPgn = parseLichessAnnotatedPgn(pgnRes.text, {
+      // Ask the open Lichess tab for DOM summary right away (don't wait until attempt 4).
+      if (job.tabId != null) {
+        try {
+          const domRes = await chrome.tabs.sendMessage(job.tabId, {
+            type: 'CHECK_ANALYSIS_DOM',
+            jobId,
             lichessGameId: gameId,
-            lichessUrl: job.lichessUrl || `https://lichess.org/${gameId}`,
           });
-          if (parsedPgn && parsedPgn.hasAnalysis) {
-            await finalizeCompletedJob(jobId, parsedPgn);
+          if (domRes?.summary && (domRes.summary.white?.acpl != null || domRes.summary.black?.acpl != null)) {
+            await handleDomSummary(jobId, domRes.summary, domRes.lichessGameId || gameId, domRes.url);
             break;
           }
+        } catch {
+          // Tab might still be loading or closed.
         }
       }
 
-      // Also ping the open Lichess tab for DOM summary fallback on later attempts.
-      if (job.tabId != null && attempt >= 4) {
-        chrome.tabs.sendMessage(job.tabId, { type: 'CHECK_ANALYSIS_DOM', jobId, lichessGameId: gameId }).catch(() => {});
-      }
-
-      // Update subtle progress message.
       const elapsedSec = Math.round((Date.now() - (job.analysisStartedAt || job.createdAt)) / 1000);
       await updateJob(jobId, {
         statusMessage: `Lichess Stockfish analyzing... (${elapsedSec}s)`,
       });
 
-      const delay = attempt <= 4 ? 3000 : attempt <= 10 ? 4500 : 6000;
+      const delay = attempt <= 4 ? 2500 : attempt <= 10 ? 4000 : 6000;
       await sleep(delay);
     }
 
-    // Check if timed out without completion.
     const finalStore = await getStore();
     const finalJob = finalStore.jobsById[jobId];
     if (
@@ -527,15 +647,189 @@ async function pollLichessAnalysis(jobId) {
       finalJob &&
       finalJob.status === 'analyzing'
     ) {
-      await updateJob(jobId, {
-        status: 'error',
-        error: 'Timed out waiting for Lichess computer analysis results. Open the Lichess game tab to check progress or click Retry.',
-        statusMessage: 'Analysis timed out',
-      });
+      if (finalJob.pendingDomSummary) {
+        await finalizeCompletedJob(
+          jobId,
+          buildResultFromDomSummary(finalJob, finalJob.pendingDomSummary)
+        );
+      } else {
+        await updateJob(jobId, {
+          status: 'error',
+          error: 'Timed out waiting for Lichess computer analysis results. Open the Lichess game tab to check progress or click Retry.',
+          statusMessage: 'Analysis timed out',
+        });
+      }
     }
   } finally {
     if (activePolls.get(jobId) === pollToken) {
       activePolls.delete(jobId);
+    }
+  }
+}
+
+async function handleDomSummary(jobId, domSummary, explicitGameId = null, tabUrl = null) {
+  const store = await getStore();
+  const job = store.jobsById[jobId];
+  if (!job || job.status === 'cancelled' || job.status === 'completed') return;
+  if (!domSummary || (domSummary.white?.acpl == null && domSummary.black?.acpl == null && domSummary.white?.accuracy == null && domSummary.black?.accuracy == null)) {
+    return;
+  }
+
+  const gameId =
+    explicitGameId ||
+    (tabUrl ? extractLichessGameId(tabUrl) : null) ||
+    job.lichessGameId ||
+    null;
+
+  // Save DOM summary immediately so phaseAccuracy (Opening/Middlegame/Endgame) is never lost.
+  await updateJob(jobId, {
+    pendingDomSummary: domSummary,
+    ...(gameId ? { lichessGameId: gameId, lichessUrl: `https://lichess.org/${gameId}` } : {}),
+    status: 'analyzing',
+    statusMessage: 'Fetching eval graph & move breakdown from Lichess...',
+  });
+
+  // Do one quick API export attempt so we include the eval graph & key moments if available.
+  if (gameId) {
+    const fetched = await tryFetchLichessResultOnce(gameId, job.pgn);
+    if (fetched.result) {
+      const merged = mergeDomSummaryIntoResult(fetched.result, domSummary, job);
+      await finalizeCompletedJob(jobId, merged);
+      return;
+    }
+  }
+
+  // Otherwise finalize immediately using Lichess's real DOM summary (including phase accuracy!).
+  const latestStore = await getStore();
+  const latestJob = latestStore.jobsById[jobId];
+  if (!latestJob || latestJob.status === 'completed' || latestJob.status === 'cancelled') return;
+  await finalizeCompletedJob(jobId, buildResultFromDomSummary(latestJob, domSummary, gameId));
+}
+
+function domSummaryMatchesJobPlayers(domSummary, job) {
+  if (!domSummary || !job?.players) return false;
+  const expected = [job.players.white, job.players.black]
+    .filter(Boolean)
+    .map((s) => s.trim().toLowerCase());
+  const actual = [domSummary.white?.name, domSummary.black?.name]
+    .filter(Boolean)
+    .map((s) => s.trim().toLowerCase());
+  if (expected.length === 0 || actual.length === 0) return false;
+  return expected.some((name) => name !== 'white' && name !== 'black' && actual.includes(name));
+}
+
+/**
+ * Actively inspect a job's tracked Lichess tab (and fallback-scan open Lichess tabs)
+ * so redirects or completed DOM summaries are never missed.
+ */
+async function inspectActiveJobNow(jobId = null) {
+  const store = await getStore();
+  const job = jobId
+    ? store.jobsById[jobId]
+    : Object.values(store.jobsById).find((j) => ACTIVE_STATUSES.has(j.status));
+  if (!job || !ACTIVE_STATUSES.has(job.status)) return null;
+
+  const tryInspectTab = async (tab) => {
+    if (!tab?.id) return false;
+    const url = tab.url || '';
+    const urlGameId = extractLichessGameId(url);
+    if (urlGameId && tab.id === job.tabId) {
+      await handleLichessGameDetected(job.jobId, urlGameId, `https://lichess.org/${urlGameId}`);
+    }
+    try {
+      const domRes = await chrome.tabs.sendMessage(tab.id, {
+        type: 'CHECK_ANALYSIS_DOM',
+        jobId: job.jobId,
+        lichessGameId: urlGameId || job.lichessGameId || null,
+      });
+      if (!domRes?.ok) return false;
+      const detectedId =
+        domRes.lichessGameId ||
+        extractLichessGameId(domRes.url) ||
+        extractLichessGameId(domRes.canonicalUrl) ||
+        urlGameId;
+
+      const isTrackedTab = tab.id === job.tabId;
+      const matchesPlayers = domRes.summary ? domSummaryMatchesJobPlayers(domRes.summary, job) : false;
+
+      if (detectedId && (isTrackedTab || matchesPlayers || (job.lichessGameId && detectedId === job.lichessGameId))) {
+        if (!isTrackedTab) {
+          const curStore = await getStore();
+          await setStore({
+            tabToJobId: { ...curStore.tabToJobId, [String(tab.id)]: job.jobId },
+          });
+          await updateJob(job.jobId, { tabId: tab.id });
+        }
+        await handleLichessGameDetected(job.jobId, detectedId, `https://lichess.org/${detectedId}`);
+      }
+
+      if (domRes.summary && (isTrackedTab || matchesPlayers || (job.lichessGameId && detectedId === job.lichessGameId))) {
+        await handleDomSummary(job.jobId, domRes.summary, detectedId, domRes.url);
+        return true;
+      }
+
+      if (isTrackedTab && detectedId) {
+        return true;
+      }
+    } catch {
+      // Content script not ready in that tab.
+    }
+    return false;
+  };
+
+  // 1. Check the tracked tab first.
+  if (job.tabId != null) {
+    try {
+      const trackedTab = await chrome.tabs.get(job.tabId);
+      if (await tryInspectTab(trackedTab)) return true;
+    } catch {
+      // Tab may have been closed or replaced.
+    }
+  }
+
+  // 2. Fallback: scan open Lichess tabs in case the game opened in another tab.
+  try {
+    const lichessTabs = await chrome.tabs.query({ url: 'https://lichess.org/*' });
+    for (const tab of lichessTabs) {
+      if (tab.id === job.tabId) continue;
+      if (await tryInspectTab(tab)) return true;
+    }
+  } catch {
+    // Ignore tab query errors.
+  }
+
+  return false;
+}
+
+/**
+ * Poll tab URL briefly after submitting lichess.org/paste so redirect detection never hangs.
+ */
+async function watchForPasteRedirect(jobId, tabId) {
+  if (!jobId || activeRedirectWatchers.has(jobId)) return;
+  const token = Symbol('redirect');
+  activeRedirectWatchers.set(jobId, token);
+
+  try {
+    for (let i = 0; i < 30; i += 1) {
+      if (activeRedirectWatchers.get(jobId) !== token) break;
+      await sleep(1200);
+      const store = await getStore();
+      const job = store.jobsById[jobId];
+      if (!job || job.status !== 'waiting_redirect') break;
+
+      const resolved = await inspectActiveJobNow(jobId);
+      if (resolved) break;
+
+      const elapsed = Math.round((Date.now() - (job.submittedAt || job.createdAt)) / 1000);
+      if (elapsed >= 8 && tabId != null) {
+        await updateJob(jobId, {
+          statusMessage: `Waiting for Lichess to import & analyze... (${elapsed}s)`,
+        });
+      }
+    }
+  } finally {
+    if (activeRedirectWatchers.get(jobId) === token) {
+      activeRedirectWatchers.delete(jobId);
     }
   }
 }
@@ -711,9 +1005,9 @@ async function handleLichessGameDetected(jobId, lichessGameId, lichessUrl) {
   }
 }
 
-// Track tab redirects to https://lichess.org/{gameId} immediately.
+// Track tab redirects to https://lichess.org/{gameId} immediately (on URL change or load complete).
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
-  const url = changeInfo.url || tab?.url;
+  const url = changeInfo.url || (changeInfo.status === 'complete' ? tab?.url : null);
   if (!url || !url.includes('lichess.org/')) return;
   const gameId = extractLichessGameId(url);
   if (!gameId) return;
@@ -724,6 +1018,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   const job = store.jobsById[jobId];
   if (!job || !ACTIVE_STATUSES.has(job.status)) return;
 
+  activeRedirectWatchers.delete(jobId);
   await handleLichessGameDetected(jobId, gameId, `https://lichess.org/${gameId}`);
 });
 
@@ -779,6 +1074,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
 
         case 'GET_STATE': {
+          const initialStore = await getStore();
+          const initialActive = Object.values(initialStore.jobsById).find((j) =>
+            ACTIVE_STATUSES.has(j.status)
+          ) || null;
+          // Auto-recover any waiting/analyzing job right when the popup opens.
+          if (initialActive) {
+            await inspectActiveJobNow(initialActive.jobId);
+          }
           const store = await getStore();
           const latestJob = store.latestJobId ? store.jobsById[store.latestJobId] || null : null;
           const activeJob = Object.values(store.jobsById).find((j) =>
@@ -790,6 +1093,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             activeJob: sanitizeJobForClient(activeJob),
             latestJob: sanitizeJobForClient(latestJob),
             history: store.history,
+          });
+          return;
+        }
+
+        case 'REFRESH_JOB_TAB': {
+          const found = await inspectActiveJobNow(msg.jobId || null);
+          const store = await getStore();
+          const job = msg.jobId
+            ? store.jobsById[msg.jobId] || null
+            : store.latestJobId
+              ? store.jobsById[store.latestJobId] || null
+              : null;
+          sendResponse({
+            ok: true,
+            found: Boolean(found),
+            job: sanitizeJobForClient(job),
           });
           return;
         }
@@ -885,9 +1204,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             return;
           }
 
-          const url = sender.tab?.url || '';
-          const gameId = extractLichessGameId(url);
+          const url = msg.url || msg.canonicalUrl || sender.tab?.url || '';
+          const gameId =
+            extractLichessGameId(url) ||
+            (msg.canonicalUrl ? extractLichessGameId(msg.canonicalUrl) : null) ||
+            (sender.tab?.url ? extractLichessGameId(sender.tab.url) : null);
           if (gameId) {
+            activeRedirectWatchers.delete(jobId);
             await handleLichessGameDetected(jobId, gameId, `https://lichess.org/${gameId}`);
             sendResponse({ ok: true, action: 'MONITOR_GAME', jobId, lichessGameId: gameId });
             return;
@@ -918,10 +1241,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
 
         case 'LICHESS_PASTE_SUBMITTED': {
-          await updateJob(msg.jobId, {
-            status: 'waiting_redirect',
-            statusMessage: 'Waiting for Lichess to import & queue analysis...',
-          });
+          const store = await getStore();
+          const job = store.jobsById[msg.jobId];
+          // Never regress if redirect detection already moved the job forward.
+          if (job && !job.lichessGameId && (job.status === 'opening_paste' || job.status === 'submitting')) {
+            await updateJob(msg.jobId, {
+              status: 'waiting_redirect',
+              submittedAt: Date.now(),
+              statusMessage: 'Waiting for Lichess to import & queue analysis...',
+            });
+            watchForPasteRedirect(msg.jobId, job.tabId ?? sender.tab?.id ?? null);
+          }
           sendResponse({ ok: true });
           return;
         }
@@ -1000,50 +1330,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
 
         case 'LICHESS_DOM_SUMMARY': {
-          const store = await getStore();
-          const job = store.jobsById[msg.jobId];
-          if (!job || job.status === 'completed' || job.status === 'cancelled') {
-            sendResponse({ ok: true });
-            return;
-          }
-          if (msg.summary && (msg.summary.white?.acpl != null || msg.summary.black?.acpl != null)) {
-            const headers = parsePgnHeaders(job.pgn || '');
-            const result = {
-              lichessGameId: job.lichessGameId,
-              lichessUrl: job.lichessUrl || `https://lichess.org/${job.lichessGameId}`,
-              opening: msg.summary.opening || null,
-              result: headers.Result || '*',
-              status: null,
-              speed: null,
-              players: {
-                white: {
-                  name: job.players?.white || headers.White || 'White',
-                  rating: job.players?.whiteElo ?? null,
-                  accuracy: msg.summary.white?.accuracy ?? null,
-                  acpl: msg.summary.white?.acpl ?? null,
-                  inaccuracy: msg.summary.white?.inaccuracy ?? 0,
-                  mistake: msg.summary.white?.mistake ?? 0,
-                  blunder: msg.summary.white?.blunder ?? 0,
-                },
-                black: {
-                  name: job.players?.black || headers.Black || 'Black',
-                  rating: job.players?.blackElo ?? null,
-                  accuracy: msg.summary.black?.accuracy ?? null,
-                  acpl: msg.summary.black?.acpl ?? null,
-                  inaccuracy: msg.summary.black?.inaccuracy ?? 0,
-                  mistake: msg.summary.black?.mistake ?? 0,
-                  blunder: msg.summary.black?.blunder ?? 0,
-                },
-              },
-              evalSeries: [],
-              keyMoments: [],
-              totalMoves: 0,
-              analyzedPlies: 0,
-              hasAnalysis: true,
-              metricsSource: 'lichess_dom',
-            };
-            await finalizeCompletedJob(msg.jobId, result);
-          }
+          await handleDomSummary(msg.jobId, msg.summary, msg.lichessGameId || null, msg.url || msg.canonicalUrl || null);
           sendResponse({ ok: true });
           return;
         }
@@ -1105,6 +1392,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
         case 'CANCEL_JOB': {
           activePolls.delete(msg.jobId);
+          activeRedirectWatchers.delete(msg.jobId);
           await updateJob(msg.jobId, {
             status: 'cancelled',
             statusMessage: 'Cancelled',

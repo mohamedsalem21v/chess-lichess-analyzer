@@ -444,6 +444,15 @@ body {
 .chip.mistake { background: rgba(245, 158, 11, 0.18); color: #fcd34d; }
 .chip.blunder { background: rgba(239, 68, 68, 0.22); color: #fca5a5; }
 
+.phase-row {
+  margin-top: 2px;
+  font-size: 9.8px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .chart-wrap {
   background: #0f141b;
   border: 1px solid rgba(255, 255, 255, 0.06);

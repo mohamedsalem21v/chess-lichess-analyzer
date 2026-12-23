@@ -338,7 +338,7 @@ export function extractChessComGameId(urlStr) {
 }
 
 /**
- * Extract an 8-char Lichess game ID from a URL (excluding non-game routes).
+ * Extract the canonical 8-char Lichess game ID from a URL (supports 8-char and 12-char IDs).
  */
 export function extractLichessGameId(urlStr) {
   if (!urlStr || typeof urlStr !== 'string') return null;
@@ -353,15 +353,26 @@ export function extractLichessGameId(urlStr) {
   const segments = parsed.pathname.split('/').filter(Boolean);
   if (segments.length === 0) return null;
 
+  const GAME_ID_RE = /^[A-Za-z0-9]{8}(?:[A-Za-z0-9]{4})?$/;
+  const ALLOWED_SECOND = /^(white|black|analysis|review|overview|practice)$/i;
+
   const first = segments[0];
-  if (LICHESS_RESERVED_PATHS.has(first.toLowerCase())) return null;
+  const firstLower = first.toLowerCase();
 
-  // Lichess game IDs are 8 base62 characters (optionally followed by /white or /black).
-  if (!/^[A-Za-z0-9]{8}$/.test(first)) return null;
+  // Handle /game/{id} or /import/{id} routes if ever encountered.
+  if ((firstLower === 'game' || firstLower === 'import') && segments.length >= 2) {
+    if (GAME_ID_RE.test(segments[1])) {
+      return segments[1].slice(0, 8);
+    }
+    return null;
+  }
+
+  if (LICHESS_RESERVED_PATHS.has(firstLower)) return null;
+  if (!GAME_ID_RE.test(first)) return null;
   if (segments.length > 2) return null;
-  if (segments.length === 2 && !/^(white|black)$/i.test(segments[1])) return null;
+  if (segments.length === 2 && !ALLOWED_SECOND.test(segments[1])) return null;
 
-  return first;
+  return first.slice(0, 8);
 }
 
 /**
