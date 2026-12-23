@@ -24,11 +24,15 @@ export const USER_ACTION_STATUSES = new Set([
 export const TIMING = {
   PASTE_LOAD_TIMEOUT_MS: 30_000,
   REDIRECT_TIMEOUT_MS: 45_000,
-  ANALYSIS_TIMEOUT_MS: 240_000,     // 4 minutes for long games / busy Fishnet queues
-  COMPLETION_GRACE_MS: 20_000,      // Minimum stability window for near-complete / PGN fallback
-  DOM_API_GRACE_MS: 45_000,         // Keep polling API well after .advice-summary appears
-  MAX_DOM_API_RETRIES: 6,
-  MIN_STABLE_CONFIRMATIONS: 2,      // Consecutive identical snapshots before fallback acceptance
+  ANALYSIS_TIMEOUT_MS: 300_000,     // 5 minutes for long games / busy Fishnet queues
+  COMPLETION_GRACE_MS: 20_000,      // Minimum stability window after data looks complete (never proof alone)
+  NEAR_COMPLETE_GRACE_MS: 30_000,   // Longer grace when last ply or accuracy is omitted
+  PGN_FALLBACK_GRACE_MS: 30_000,    // Longer grace before accepting annotated PGN instead of JSON
+  DOM_API_GRACE_MS: 60_000,         // Keep polling API well after .advice-summary appears
+  MAX_DOM_API_RETRIES: 8,
+  MIN_STABLE_CONFIRMATIONS: 3,      // >= 3 consecutive identical polls for strict JSON completion
+  NEAR_COMPLETE_CONFIRMATIONS: 4,   // >= 4 consecutive identical polls for near-complete / PGN fallback
+  STABILITY_POLL_DELAY_MS: 7_000,   // ~7s between confirmation polls (3 polls span ~21s cleanly)
   ALARM_MIN_MINUTES: 0.5,           // Chrome 120+ supports 30s alarms; older Chrome clamps to 1m
   INITIAL_POLL_DELAY_MS: 4_000,
   RATE_LIMIT_DELAY_MS: 20_000,
@@ -215,11 +219,11 @@ export function canSafelyCloseTab({
  */
 export function getPollDelayMs(
   attempt,
-  { rateLimited = false, hasDomSummary = false, nearComplete = false } = {}
+  { rateLimited = false, hasDomSummary = false, nearComplete = false, confirmingStability = false } = {}
 ) {
   if (rateLimited) return TIMING.RATE_LIMIT_DELAY_MS;
-  if (nearComplete) return 5_000;
-  if (hasDomSummary) return 5_000;
+  if (confirmingStability || nearComplete) return TIMING.STABILITY_POLL_DELAY_MS;
+  if (hasDomSummary) return 6_000;
   const n = Math.max(1, attempt || 1);
   if (n <= 2) return TIMING.INITIAL_POLL_DELAY_MS;
   if (n <= 5) return 5_500;
@@ -243,14 +247,19 @@ export function isDomSummaryComplete(domSummary) {
 }
 
 /**
- * Determine whether a stable near-complete API or PGN candidate may be finalized as a fallback.
- * Never triggers on a delay alone — requires full-enough data + unchanged consecutive snapshots.
+ * Determine whether a candidate snapshot has stayed completely unchanged across enough
+ * consecutive polls AND for at least `graceMs`. NEVER triggers on delay alone.
  */
-export function shouldAcceptStableCandidate(candidate, now = Date.now(), graceMs = TIMING.COMPLETION_GRACE_MS) {
+export function shouldAcceptStableCandidate(
+  candidate,
+  now = Date.now(),
+  graceMs = TIMING.COMPLETION_GRACE_MS,
+  minConfirmations = TIMING.MIN_STABLE_CONFIRMATIONS
+) {
   if (!candidate || !candidate.signature) return false;
   const confirmations = candidate.confirmations || 0;
   const firstSeenAt = candidate.firstSeenAt || now;
-  return confirmations >= TIMING.MIN_STABLE_CONFIRMATIONS && now - firstSeenAt >= graceMs;
+  return confirmations >= minConfirmations && now - firstSeenAt >= graceMs;
 }
 
 /**

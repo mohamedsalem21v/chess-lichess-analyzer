@@ -8,9 +8,10 @@ import {
   validatePgn,
 } from './shared/pgn-utils.js';
 import {
-  formatSummaryText,
+  compareAnalysisSnapshots,
   evaluateAnnotatedPgnCompletion,
   evaluateLichessAnalysisCompletion,
+  formatSummaryText,
   parseLichessAnnotatedPgn,
   parseLichessGameJson,
 } from './shared/analysis-parser.js';
@@ -51,6 +52,8 @@ const STORAGE_KEYS = {
 
 const MAX_HISTORY = 25;
 const MAX_JOBS_STORED = 20;
+const MAX_POLL_LOGS = 60;
+const MAX_ACCURACY_HISTORY = 60;
 const JOB_ALARM_NAME = 'chess-lichess-job-tick';
 const NOTIFICATION_PREFIX = 'job-attn:';
 
@@ -164,8 +167,78 @@ function sanitizeJobForClient(job) {
     // Strictly prevent partial or unfinalized results from reaching the overlay or popup.
     result: isFinal ? job.result : null,
     partialProgress: job.partialProgress || null,
+    finalizationReport: isFinal ? (job.finalizationReport || null) : null,
     allowAnonymous: Boolean(job.allowAnonymous),
     fromCache: Boolean(job.fromCache),
+  };
+}
+
+function appendBounded(arr, item, maxLen) {
+  const next = Array.isArray(arr) ? arr.concat(item) : [item];
+  return next.length > maxLen ? next.slice(next.length - maxLen) : next;
+}
+
+function logPollDiagnostic(entry) {
+  try {
+    console.info(
+      `[ChessLichess:poll] job=${entry.jobId} game=${entry.lichessGameId || '-'} #${entry.attempt} ` +
+      `src=${entry.source} cand=${entry.candidateKind} evals=${entry.evaluatedCount}/${entry.movesCount} ` +
+      `missing=${entry.missingEvalCount} depth=${entry.depthStats?.avg ?? 'n/a'} ` +
+      `acc=(W:${entry.whiteAccuracy ?? '-'},B:${entry.blackAccuracy ?? '-'}) ` +
+      `domInProg=${entry.domInProgress} changed=${(entry.diff?.changedFields || []).join(',') || 'none'} ` +
+      `decision=${entry.decision} reason=${entry.reason}`
+    );
+  } catch {
+    // Ignore console errors.
+  }
+}
+
+function buildFinalizationReport(job, completionPath, conditions, completedAt, finalResult) {
+  const accHist = Array.isArray(job.accuracyHistory) ? job.accuracyHistory : [];
+  const firstWithAcc = accHist.find((h) => h.white != null || h.black != null) || null;
+  const finalWhiteAcc = finalResult?.players?.white?.accuracy ?? null;
+  const finalBlackAcc = finalResult?.players?.black?.accuracy ?? null;
+
+  let accuracyChangedDuringAnalysis = false;
+  let lastSeenW = null;
+  let lastSeenB = null;
+  for (const h of accHist) {
+    if (h.white != null) {
+      if (lastSeenW != null && h.white !== lastSeenW) accuracyChangedDuringAnalysis = true;
+      lastSeenW = h.white;
+    }
+    if (h.black != null) {
+      if (lastSeenB != null && h.black !== lastSeenB) accuracyChangedDuringAnalysis = true;
+      lastSeenB = h.black;
+    }
+  }
+  if (firstWithAcc) {
+    if (firstWithAcc.white != null && finalWhiteAcc != null && firstWithAcc.white !== finalWhiteAcc) {
+      accuracyChangedDuringAnalysis = true;
+    }
+    if (firstWithAcc.black != null && finalBlackAcc != null && firstWithAcc.black !== finalBlackAcc) {
+      accuracyChangedDuringAnalysis = true;
+    }
+  }
+
+  return {
+    jobId: job.jobId,
+    lichessGameId: finalResult?.lichessGameId || job.lichessGameId || null,
+    completionPath,
+    conditions,
+    finalizedAt: new Date(completedAt).toISOString(),
+    finalizedAtMs: completedAt,
+    elapsedSinceSubmitMs: completedAt - (job.submittedAt || job.analysisStartedAt || job.createdAt || completedAt),
+    totalPolls: job.pollAttempts || 0,
+    accuracyChangedDuringAnalysis,
+    initialVsFinalAccuracy: {
+      initialWhite: firstWithAcc?.white ?? null,
+      finalWhite: finalWhiteAcc,
+      initialBlack: firstWithAcc?.black ?? null,
+      finalBlack: finalBlackAcc,
+    },
+    finalDepthStats: job.lastPollSnapshot?.depthStats || null,
+    accuracyHistory: accHist,
   };
 }
 
@@ -586,7 +659,7 @@ async function fetchTextWithTimeout(url, options = {}, timeoutMs = 15000) {
 /**
  * Save a completed analysis result to history and cache, then optionally close Lichess tab.
  */
-async function finalizeCompletedJob(jobId, result) {
+async function finalizeCompletedJob(jobId, result, finalizationMeta = null) {
   const updatedJob = await withStoreLock(async () => {
     const store = await getStore();
     const job = store.jobsById[jobId];
@@ -616,10 +689,19 @@ async function finalizeCompletedJob(jobId, result) {
     };
 
     const completedAt = Date.now();
+    const finalizationReport = buildFinalizationReport(
+      job,
+      finalizationMeta?.completionPath || 'unknown',
+      finalizationMeta?.conditions || {},
+      completedAt,
+      nextResult
+    );
+
     const next = {
       ...job,
       userColor,
       result: nextResult,
+      finalizationReport,
       status: 'completed',
       statusMessage: 'Computer analysis complete',
       error: null,
@@ -689,6 +771,12 @@ async function finalizeCompletedJob(jobId, result) {
   });
 
   if (!updatedJob) return null;
+
+  try {
+    console.info('[ChessLichess:finalized]', JSON.stringify(updatedJob.finalizationReport));
+  } catch {
+    // Ignore console errors.
+  }
 
   clearJobNotification(jobId);
   updateBadgeForJob(updatedJob);
@@ -803,6 +891,7 @@ function buildResultFromDomSummary(job, domSummary, explicitGameId = null) {
 async function fetchLichessAnalysisTick(gameId, pgn, attempt = 1, forceStrategy = null) {
   if (!gameId) {
     return {
+      source: 'none',
       kind: 'empty',
       result: null,
       completion: null,
@@ -821,40 +910,40 @@ async function fetchLichessAnalysisTick(gameId, pgn, attempt = 1, forceStrategy 
           : 'api'
   );
 
-  const evaluateJsonPayload = (data) => {
+  const evaluateJsonPayload = (data, source) => {
     const completion = evaluateLichessAnalysisCompletion(data, pgn);
     if (completion.complete) {
       const parsed = parseLichessGameJson(data, pgn);
       if (parsed && parsed.hasAnalysis) {
-        return { kind: 'complete', result: parsed, completion, rateLimited: false, status: 200 };
+        return { source, kind: 'complete', result: parsed, completion, rateLimited: false, status: 200 };
       }
     }
     if (completion.nearComplete) {
       const parsed = parseLichessGameJson(data, pgn);
       if (parsed && parsed.hasAnalysis) {
-        return { kind: 'near_complete', result: parsed, completion, rateLimited: false, status: 200 };
+        return { source, kind: 'near_complete', result: parsed, completion, rateLimited: false, status: 200 };
       }
     }
     if (completion.hasAnyAnalysis) {
-      return { kind: 'partial', result: null, completion, rateLimited: false, status: 200 };
+      return { source, kind: 'partial', result: null, completion, rateLimited: false, status: 200 };
     }
-    return { kind: 'empty', result: null, completion, rateLimited: false, status: 200 };
+    return { source, kind: 'empty', result: null, completion, rateLimited: false, status: 200 };
   };
 
   if (strategy === 'api') {
     const url = `https://lichess.org/api/game/export/${encodeURIComponent(gameId)}?evals=true&accuracy=true&opening=true&clocks=true`;
     const res = await fetchJsonWithTimeout(url, { Accept: 'application/json' });
-    if (res.status === 429) return { kind: 'rate_limited', result: null, completion: null, rateLimited: true, status: 429 };
-    if (res.ok && res.data) return evaluateJsonPayload(res.data);
-    return { kind: 'empty', result: null, completion: null, rateLimited: false, status: res.status };
+    if (res.status === 429) return { source: 'api', kind: 'rate_limited', result: null, completion: null, rateLimited: true, status: 429 };
+    if (res.ok && res.data) return evaluateJsonPayload(res.data, 'api');
+    return { source: 'api', kind: 'empty', result: null, completion: null, rateLimited: false, status: res.status };
   }
 
   if (strategy === 'web') {
     const url = `https://lichess.org/game/export/${encodeURIComponent(gameId)}?evals=true&accuracy=true&opening=true&clocks=true&pgnInJson=true`;
     const res = await fetchJsonWithTimeout(url, { Accept: 'application/json' });
-    if (res.status === 429) return { kind: 'rate_limited', result: null, completion: null, rateLimited: true, status: 429 };
-    if (res.ok && res.data) return evaluateJsonPayload(res.data);
-    return { kind: 'empty', result: null, completion: null, rateLimited: false, status: res.status };
+    if (res.status === 429) return { source: 'web', kind: 'rate_limited', result: null, completion: null, rateLimited: true, status: 429 };
+    if (res.ok && res.data) return evaluateJsonPayload(res.data, 'web');
+    return { source: 'web', kind: 'empty', result: null, completion: null, rateLimited: false, status: res.status };
   }
 
   if (strategy === 'ids') {
@@ -867,24 +956,24 @@ async function fetchLichessAnalysisTick(gameId, pgn, attempt = 1, forceStrategy 
       },
       body: gameId,
     });
-    if (res.status === 429) return { kind: 'rate_limited', result: null, completion: null, rateLimited: true, status: 429 };
+    if (res.status === 429) return { source: 'ids', kind: 'rate_limited', result: null, completion: null, rateLimited: true, status: 429 };
     if (res.ok && res.text.trim()) {
       try {
         const firstLine = res.text.trim().split('\n')[0];
         const obj = JSON.parse(firstLine);
-        return evaluateJsonPayload(obj);
+        return evaluateJsonPayload(obj, 'ids');
       } catch {
         // Ignore NDJSON parse issues.
       }
     }
-    return { kind: 'empty', result: null, completion: null, rateLimited: false, status: res.status };
+    return { source: 'ids', kind: 'empty', result: null, completion: null, rateLimited: false, status: res.status };
   }
 
   const pgnUrl = `https://lichess.org/game/export/${encodeURIComponent(gameId)}?evals=true&clocks=true&opening=true`;
   const res = await fetchTextWithTimeout(pgnUrl, {
     headers: { Accept: 'application/x-chess-pgn, text/plain' },
   });
-  if (res.status === 429) return { kind: 'rate_limited', result: null, completion: null, rateLimited: true, status: 429 };
+  if (res.status === 429) return { source: 'pgn', kind: 'rate_limited', result: null, completion: null, rateLimited: true, status: 429 };
   if (res.ok && res.text.includes('[%eval')) {
     const parsedPgn = parseLichessAnnotatedPgn(res.text, {
       lichessGameId: gameId,
@@ -893,12 +982,12 @@ async function fetchLichessAnalysisTick(gameId, pgn, attempt = 1, forceStrategy 
     if (parsedPgn && parsedPgn.hasAnalysis) {
       const completion = evaluateAnnotatedPgnCompletion(parsedPgn);
       if (completion.complete) {
-        return { kind: 'pgn_complete', result: parsedPgn, completion, rateLimited: false, status: res.status };
+        return { source: 'pgn', kind: 'pgn_complete', result: parsedPgn, completion, rateLimited: false, status: res.status };
       }
-      return { kind: 'partial', result: null, completion, rateLimited: false, status: res.status };
+      return { source: 'pgn', kind: 'partial', result: null, completion, rateLimited: false, status: res.status };
     }
   }
-  return { kind: 'empty', result: null, completion: null, rateLimited: false, status: res.status };
+  return { source: 'pgn', kind: 'empty', result: null, completion: null, rateLimited: false, status: res.status };
 }
 
 async function handleNeedsUserAction(jobId, status, message, title) {
@@ -941,7 +1030,7 @@ async function handleDomSummary(
   domSummary,
   explicitGameId = null,
   tabUrl = null,
-  { analysisInProgress = false } = {}
+  { analysisInProgress = false, inProgressReason = null, skipImmediateTick = false } = {}
 ) {
   const store = await getStore();
   const job = store.jobsById[jobId];
@@ -982,7 +1071,7 @@ async function handleDomSummary(
     },
   });
 
-  // Track stability: any change resets the stability timer & confirmation counter.
+  // Track stability: any change or in-progress indicator resets stability AND API candidates.
   const sameAsBefore = job.domSummarySignature === signature && !analysisInProgress;
   const domSummaryStableSince = analysisInProgress
     ? now
@@ -995,8 +1084,23 @@ async function handleDomSummary(
       ? (job.domSummaryStableCount || 1) + 1
       : 1;
 
+  const domChanged = Boolean(job.domSummarySignature && job.domSummarySignature !== signature);
+  const resetApiCandidates = Boolean(analysisInProgress || domChanged);
+
   const firstCapture = !job.pendingDomSummary;
   const completeDom = !analysisInProgress && isDomSummaryComplete(domSummary);
+
+  const domAccEntry = {
+    poll: job.pollAttempts || 0,
+    at: now,
+    elapsedMs: now - (job.submittedAt || job.analysisStartedAt || job.createdAt || now),
+    source: 'dom',
+    white: domSummary.white?.accuracy ?? null,
+    black: domSummary.black?.accuracy ?? null,
+    whiteAcpl: domSummary.white?.acpl ?? null,
+    blackAcpl: domSummary.black?.acpl ?? null,
+    domInProgress: Boolean(analysisInProgress),
+  };
 
   await updateJob(jobId, {
     pendingDomSummary: domSummary,
@@ -1005,7 +1109,10 @@ async function handleDomSummary(
     domSummaryStableSince,
     domSummaryStableCount,
     domAnalysisInProgress: Boolean(analysisInProgress),
+    domInProgressReason: analysisInProgress ? (inProgressReason || 'dom_busy') : null,
     domApiRetries: job.domApiRetries || 0,
+    accuracyHistory: appendBounded(job.accuracyHistory, domAccEntry, MAX_ACCURACY_HISTORY),
+    ...(resetApiCandidates ? { pendingApiCandidate: null, pendingPgnCandidate: null } : {}),
     ...(gameId ? { lichessGameId: gameId, lichessUrl: `https://lichess.org/${gameId}` } : {}),
     status: 'analyzing',
     statusMessage: analysisInProgress
@@ -1014,12 +1121,12 @@ async function handleDomSummary(
         ? 'Waiting for full Lichess eval graph & move data...'
         : 'Waiting for Lichess to finish analyzing both sides...',
     analysisStartedAt: job.analysisStartedAt || now,
-    ...(firstCapture ? { nextPollAt: now } : {}),
+    ...(firstCapture && !skipImmediateTick ? { nextPollAt: now } : {}),
   });
 
-  if (firstCapture) {
+  if (firstCapture && !skipImmediateTick) {
     await runJobTick(jobId);
-  } else {
+  } else if (!skipImmediateTick) {
     await scheduleNextJobWakeup();
   }
 }
@@ -1070,7 +1177,7 @@ async function tryPushPasteSubmit(jobId, tabId) {
 /**
  * Strictly inspect ONLY the tab owned by this job (never scans pre-existing user Lichess tabs).
  */
-async function inspectOwnedTabNow(jobId) {
+async function inspectOwnedTabNow(jobId, { skipImmediateTick = false } = {}) {
   const store = await getStore();
   const job = store.jobsById[jobId];
   if (!job || (!ACTIVE_STATUSES.has(job.status) && !USER_ACTION_STATUSES.has(job.status))) {
@@ -1146,7 +1253,7 @@ async function inspectOwnedTabNow(jobId) {
     }
   }
 
-  // Ask content script on our owned tab for canonical URL / DOM summary / request state.
+  // Ask content script on our owned tab for canonical URL / DOM summary / in-progress state.
   if (ACTIVE_STATUSES.has(job.status)) {
     try {
       const domRes = await chrome.tabs.sendMessage(tab.id, {
@@ -1176,11 +1283,25 @@ async function inspectOwnedTabNow(jobId) {
         await handleLichessGameDetected(jobId, detectedId, `https://lichess.org/${detectedId}`);
       }
 
+      const inProg = Boolean(domRes.analysisInProgress);
+      const inProgReason = inProg ? (domRes.inProgressReason || 'dom_busy') : null;
+
       if (domRes.summary) {
         await handleDomSummary(jobId, domRes.summary, detectedId, domRes.url, {
-          analysisInProgress: Boolean(domRes.analysisInProgress),
+          analysisInProgress: inProg,
+          inProgressReason: inProgReason,
+          skipImmediateTick,
         });
         return true;
+      }
+
+      // Even without a summary block yet, persist live DOM in-progress state so API polling respects it.
+      if (typeof domRes.analysisInProgress === 'boolean') {
+        await updateJob(jobId, {
+          domAnalysisInProgress: inProg,
+          domInProgressReason: inProgReason,
+          ...(inProg ? { pendingApiCandidate: null, pendingPgnCandidate: null } : {}),
+        });
       }
 
       if (domRes.requestState === 'needs_login') {
@@ -1202,8 +1323,10 @@ async function inspectOwnedTabNow(jobId) {
   return false;
 }
 
-function trackStableCandidate(existing, signature, now) {
-  if (!signature) return { firstSeenAt: now, confirmations: 1, signature: '' };
+function trackStableCandidate(existing, signature, now, forceReset = false) {
+  if (forceReset || !signature) {
+    return { signature: signature || '', firstSeenAt: now, confirmations: 1 };
+  }
   if (existing && existing.signature === signature) {
     return {
       signature,
@@ -1227,8 +1350,59 @@ function formatProgressText(prefix, progress, elapsedSec) {
   return `${prefix} (${elapsedSec}s)`;
 }
 
+function makePollLogEntry({
+  job,
+  attempt,
+  tickNow,
+  source,
+  candidateKind,
+  completion,
+  diff,
+  domInProgress,
+  domInProgressReason,
+  decision,
+  reason,
+  stableConfirmations = 0,
+  stableMs = 0,
+}) {
+  const elapsedMs = tickNow - (job.submittedAt || job.analysisStartedAt || job.createdAt || tickNow);
+  return {
+    jobId: job.jobId,
+    lichessGameId: job.lichessGameId || null,
+    attempt,
+    timestamp: new Date(tickNow).toISOString(),
+    timestampMs: tickNow,
+    elapsedMs,
+    source,
+    status: job.status,
+    candidateKind,
+    movesCount: completion?.movesCount ?? completion?.totalPlies ?? 0,
+    evaluatedCount: completion?.evaluatedCount ?? completion?.analyzedPlies ?? 0,
+    missingEvalCount: completion?.missingEvalCount ?? 0,
+    missingInteriorCount: completion?.missingInteriorCount ?? 0,
+    whiteAccuracy: completion?.white?.accuracy ?? completion?.snapshot?.white?.accuracy ?? null,
+    blackAccuracy: completion?.black?.accuracy ?? completion?.snapshot?.black?.accuracy ?? null,
+    whiteAcpl: completion?.white?.acpl ?? completion?.snapshot?.white?.acpl ?? null,
+    blackAcpl: completion?.black?.acpl ?? completion?.snapshot?.black?.acpl ?? null,
+    whiteHasStats: Boolean(completion?.white?.hasStats),
+    blackHasStats: Boolean(completion?.black?.hasStats),
+    whiteHasAccuracy: Boolean(completion?.white?.hasAccuracy),
+    blackHasAccuracy: Boolean(completion?.black?.hasAccuracy),
+    depthStats: completion?.depthStats || { hasDepth: false, count: 0, min: null, max: null, avg: null },
+    diff,
+    domInProgress: Boolean(domInProgress),
+    domInProgressReason: domInProgressReason || null,
+    decision,
+    reason,
+    stableConfirmations,
+    stableMs,
+  };
+}
+
 /**
  * Execute one persisted, idempotent tick for an active job (safe across MV3 SW restarts).
+ * Logs full per-poll diagnostics and requires multi-poll stability + live DOM check +
+ * minimum 20s grace window across ALL completion paths.
  */
 async function runJobTick(jobId) {
   if (!jobId || inFlightTicks.has(jobId)) return;
@@ -1242,7 +1416,7 @@ async function runJobTick(jobId) {
     const now = Date.now();
     const timeout = isJobTimedOut(job, now);
     if (timeout?.timedOut) {
-      // On timeout, only finalize from DOM if the DOM summary is genuinely complete and stable.
+      // On timeout, only finalize from DOM if the DOM summary is complete, NOT in progress, and stable.
       if (
         job.pendingDomSummary &&
         job.domAnalysisInProgress !== true &&
@@ -1250,7 +1424,19 @@ async function runJobTick(jobId) {
         (job.domSummaryStableCount || 0) >= TIMING.MIN_STABLE_CONFIRMATIONS &&
         now - (job.domSummaryStableSince || now) >= TIMING.COMPLETION_GRACE_MS
       ) {
-        await finalizeCompletedJob(jobId, buildResultFromDomSummary(job, job.pendingDomSummary));
+        await finalizeCompletedJob(
+          jobId,
+          buildResultFromDomSummary(job, job.pendingDomSummary),
+          {
+            completionPath: 'dom_fallback_on_timeout',
+            conditions: {
+              domAnalysisInProgress: false,
+              domSummaryStableCount: job.domSummaryStableCount,
+              domStableMs: now - (job.domSummaryStableSince || now),
+              domApiRetries: job.domApiRetries || 0,
+            },
+          }
+        );
         return;
       }
       const p = job.partialProgress;
@@ -1264,7 +1450,7 @@ async function runJobTick(jobId) {
 
     // Paste / redirect stages: inspect owned tab only.
     if (job.status === 'opening_paste' || job.status === 'submitting' || job.status === 'waiting_redirect') {
-      await inspectOwnedTabNow(jobId);
+      await inspectOwnedTabNow(jobId, { skipImmediateTick: true });
       const latest = (await getStore()).jobsById[jobId];
       if (latest && latest.status !== 'analyzing' && ACTIVE_STATUSES.has(latest.status)) {
         const elapsed = Math.round((Date.now() - (latest.submittedAt || latest.createdAt)) / 1000);
@@ -1281,20 +1467,24 @@ async function runJobTick(jobId) {
     // Analyzing stage: one lightweight Lichess API call per tick.
     if (job.status === 'analyzing' && job.lichessGameId) {
       const attempt = (job.pollAttempts || 0) + 1;
-      const forceStrategy = job.pendingDomSummary
-        ? (['api', 'ids', 'web', 'pgn'][(job.domApiRetries || 0) % 4])
-        : null;
+
+      // Once a JSON candidate is being confirmed for stability, keep polling JSON ('api')
+      // so consecutive snapshots compare like-for-like fields/evals/depths.
+      const forceStrategy = job.pendingApiCandidate
+        ? 'api'
+        : job.pendingDomSummary
+          ? (['api', 'ids', 'web', 'pgn'][(job.domApiRetries || 0) % 4])
+          : null;
 
       const fetched = await fetchLichessAnalysisTick(job.lichessGameId, job.pgn, attempt, forceStrategy);
       const tickNow = Date.now();
 
-      // 1. Strictly complete JSON API export — safe to finalize immediately.
-      if (fetched.kind === 'complete' && fetched.result) {
-        const enriched = job.pendingDomSummary
-          ? mergeDomSummaryIntoResult(fetched.result, job.pendingDomSummary, job)
-          : fetched.result;
-        await finalizeCompletedJob(jobId, enriched);
-        return;
+      // Always refresh live DOM state BEFORE any candidate can finalize so we never rely on stale flags.
+      if (
+        (fetched.kind === 'complete' || fetched.kind === 'near_complete' || fetched.kind === 'pgn_complete') &&
+        job.tabId != null
+      ) {
+        await inspectOwnedTabNow(jobId, { skipImmediateTick: true });
       }
 
       const freshStore = await getStore();
@@ -1302,29 +1492,242 @@ async function runJobTick(jobId) {
       if (!freshJob || freshJob.status !== 'analyzing') return;
 
       const elapsedSec = Math.round((tickNow - (freshJob.analysisStartedAt || freshJob.createdAt)) / 1000);
+      const domInProgress = freshJob.domAnalysisInProgress === true;
+      const domInProgressReason = freshJob.domInProgressReason || null;
+      const currSnapshot = fetched.completion?.snapshot || null;
+      const prevSnapshot = freshJob.lastPollSnapshot || null;
+      const diff = compareAnalysisSnapshots(prevSnapshot, currSnapshot);
 
-      // 2. Near-complete JSON export (e.g. final mate ply omitted / accuracy missing on tiny game).
-      //    Wait until identical across consecutive polls AND >= 20s stability grace window.
-      if (fetched.kind === 'near_complete' && fetched.result && fetched.completion) {
+      const nextAccHistory = currSnapshot
+        ? appendBounded(
+            freshJob.accuracyHistory,
+            {
+              poll: attempt,
+              at: tickNow,
+              elapsedMs: tickNow - (freshJob.submittedAt || freshJob.analysisStartedAt || freshJob.createdAt || tickNow),
+              source: fetched.source,
+              white: currSnapshot.white?.accuracy ?? null,
+              black: currSnapshot.black?.accuracy ?? null,
+              whiteAcpl: currSnapshot.white?.acpl ?? null,
+              blackAcpl: currSnapshot.black?.acpl ?? null,
+              evaluatedCount: currSnapshot.evaluatedCount,
+              movesCount: currSnapshot.movesCount,
+              avgDepth: currSnapshot.depthStats?.avg ?? null,
+              maxDepth: currSnapshot.depthStats?.max ?? null,
+            },
+            MAX_ACCURACY_HISTORY
+          )
+        : (freshJob.accuracyHistory || []);
+
+      const recordPoll = (decision, reason, stableConfirmations = 0, stableMs = 0) => {
+        const entry = makePollLogEntry({
+          job: freshJob,
+          attempt,
+          tickNow,
+          source: fetched.source,
+          candidateKind: fetched.kind,
+          completion: fetched.completion,
+          diff,
+          domInProgress,
+          domInProgressReason,
+          decision,
+          reason,
+          stableConfirmations,
+          stableMs,
+        });
+        logPollDiagnostic(entry);
+        return appendBounded(freshJob.pollLogs, entry, MAX_POLL_LOGS);
+      };
+
+      const progressPatch = fetched.completion
+        ? {
+            partialProgress: {
+              evaluatedCount: fetched.completion.evaluatedCount ?? fetched.completion.analyzedPlies ?? 0,
+              movesCount: fetched.completion.movesCount ?? fetched.completion.totalPlies ?? 0,
+            },
+            lastPollSnapshot: currSnapshot || freshJob.lastPollSnapshot || null,
+          }
+        : {};
+
+      // Gate 0: NEVER finalize while the Lichess tab DOM explicitly says analysis is still running.
+      if (
+        domInProgress &&
+        (fetched.kind === 'complete' || fetched.kind === 'near_complete' || fetched.kind === 'pgn_complete')
+      ) {
+        const nextLogs = recordPoll(
+          'rejected',
+          `dom_in_progress:${domInProgressReason || 'unknown'}`,
+          0,
+          0
+        );
+        await updateJob(jobId, {
+          ...progressPatch,
+          pollAttempts: attempt,
+          accuracyHistory: nextAccHistory,
+          pollLogs: nextLogs,
+          pendingApiCandidate: null,
+          pendingPgnCandidate: null,
+          nextPollAt: tickNow + getPollDelayMs(attempt, { confirmingStability: true }),
+          statusMessage: formatProgressText(
+            'Lichess Stockfish still analyzing...',
+            fetched.completion,
+            elapsedSec
+          ),
+        });
+        return;
+      }
+
+      // 1. Structurally complete JSON API export — MUST pass multi-poll stability (evals, depths,
+      //    judgments, ACPL, and BOTH players' accuracies unchanged) + >= 20s grace window.
+      if (fetched.kind === 'complete' && fetched.result && fetched.completion) {
+        const changed = Boolean(diff.hasPrevious && diff.anyChange);
         const nextCand = trackStableCandidate(
           freshJob.pendingApiCandidate,
           fetched.completion.signature,
-          tickNow
+          tickNow,
+          changed
         );
-        if (shouldAcceptStableCandidate(nextCand, tickNow, TIMING.COMPLETION_GRACE_MS)) {
+        const stableMs = tickNow - (nextCand.firstSeenAt || tickNow);
+
+        if (
+          !changed &&
+          shouldAcceptStableCandidate(
+            nextCand,
+            tickNow,
+            TIMING.COMPLETION_GRACE_MS,
+            TIMING.MIN_STABLE_CONFIRMATIONS
+          )
+        ) {
+          const nextLogs = recordPoll(
+            'accepted',
+            'json_complete_stable_confirmed',
+            nextCand.confirmations,
+            stableMs
+          );
+          await updateJob(jobId, {
+            ...progressPatch,
+            pollAttempts: attempt,
+            accuracyHistory: nextAccHistory,
+            pollLogs: nextLogs,
+          });
           const enriched = freshJob.pendingDomSummary
             ? mergeDomSummaryIntoResult(fetched.result, freshJob.pendingDomSummary, freshJob)
             : fetched.result;
-          await finalizeCompletedJob(jobId, enriched);
+          await finalizeCompletedJob(jobId, enriched, {
+            completionPath: 'json_complete_stable',
+            conditions: {
+              source: fetched.source,
+              movesCount: fetched.completion.movesCount,
+              evaluatedCount: fetched.completion.evaluatedCount,
+              missingEvalCount: fetched.completion.missingEvalCount,
+              missingInteriorCount: fetched.completion.missingInteriorCount,
+              hasBothSideStats: true,
+              hasBothAccuracy: true,
+              depthStats: fetched.completion.depthStats,
+              domInProgress: false,
+              stableConfirmations: nextCand.confirmations,
+              minRequiredConfirmations: TIMING.MIN_STABLE_CONFIRMATIONS,
+              stableMs,
+              minGraceMs: TIMING.COMPLETION_GRACE_MS,
+            },
+          });
           return;
         }
+
+        const rejectReason = changed
+          ? `data_changed:${diff.changedFields.join(',') || 'signature'}`
+          : nextCand.confirmations < TIMING.MIN_STABLE_CONFIRMATIONS
+            ? `awaiting_stability_polls:${nextCand.confirmations}/${TIMING.MIN_STABLE_CONFIRMATIONS}`
+            : `awaiting_grace_window:${Math.round(stableMs / 1000)}s/${Math.round(TIMING.COMPLETION_GRACE_MS / 1000)}s`;
+
+        const nextLogs = recordPoll('rejected', rejectReason, nextCand.confirmations, stableMs);
         await updateJob(jobId, {
+          ...progressPatch,
           pollAttempts: attempt,
+          accuracyHistory: nextAccHistory,
+          pollLogs: nextLogs,
           pendingApiCandidate: nextCand,
-          partialProgress: {
-            evaluatedCount: fetched.completion.evaluatedCount,
-            movesCount: fetched.completion.movesCount,
-          },
+          pendingPgnCandidate: null,
+          nextPollAt: tickNow + getPollDelayMs(attempt, { confirmingStability: true }),
+          statusMessage: formatProgressText(
+            changed
+              ? 'Lichess updating analysis — waiting...'
+              : `Confirming final Lichess analysis (${nextCand.confirmations}/${TIMING.MIN_STABLE_CONFIRMATIONS})`,
+            fetched.completion,
+            elapsedSec
+          ),
+        });
+        return;
+      }
+
+      // 2. Near-complete JSON export (e.g. final mate ply omitted / accuracy omitted on ultra-short game).
+      //    Stricter requirement: >= 4 consecutive unchanged polls AND >= 30s grace window.
+      if (fetched.kind === 'near_complete' && fetched.result && fetched.completion) {
+        const changed = Boolean(diff.hasPrevious && diff.anyChange);
+        const nextCand = trackStableCandidate(
+          freshJob.pendingApiCandidate,
+          fetched.completion.signature,
+          tickNow,
+          changed
+        );
+        const stableMs = tickNow - (nextCand.firstSeenAt || tickNow);
+
+        if (
+          !changed &&
+          shouldAcceptStableCandidate(
+            nextCand,
+            tickNow,
+            TIMING.NEAR_COMPLETE_GRACE_MS,
+            TIMING.NEAR_COMPLETE_CONFIRMATIONS
+          )
+        ) {
+          const nextLogs = recordPoll(
+            'accepted',
+            'json_near_complete_stable_confirmed',
+            nextCand.confirmations,
+            stableMs
+          );
+          await updateJob(jobId, {
+            ...progressPatch,
+            pollAttempts: attempt,
+            accuracyHistory: nextAccHistory,
+            pollLogs: nextLogs,
+          });
+          const enriched = freshJob.pendingDomSummary
+            ? mergeDomSummaryIntoResult(fetched.result, freshJob.pendingDomSummary, freshJob)
+            : fetched.result;
+          await finalizeCompletedJob(jobId, enriched, {
+            completionPath: 'json_near_complete_stable',
+            conditions: {
+              source: fetched.source,
+              movesCount: fetched.completion.movesCount,
+              evaluatedCount: fetched.completion.evaluatedCount,
+              missingEvalCount: fetched.completion.missingEvalCount,
+              missingInteriorCount: fetched.completion.missingInteriorCount,
+              hasBothSideStats: fetched.completion.hasBothSideStats,
+              hasBothAccuracy: fetched.completion.hasBothAccuracy,
+              depthStats: fetched.completion.depthStats,
+              domInProgress: false,
+              stableConfirmations: nextCand.confirmations,
+              minRequiredConfirmations: TIMING.NEAR_COMPLETE_CONFIRMATIONS,
+              stableMs,
+              minGraceMs: TIMING.NEAR_COMPLETE_GRACE_MS,
+            },
+          });
+          return;
+        }
+
+        const rejectReason = changed
+          ? `near_complete_changed:${diff.changedFields.join(',') || 'signature'}`
+          : `awaiting_near_complete_stability:${nextCand.confirmations}/${TIMING.NEAR_COMPLETE_CONFIRMATIONS}:${Math.round(stableMs / 1000)}s`;
+
+        const nextLogs = recordPoll('rejected', rejectReason, nextCand.confirmations, stableMs);
+        await updateJob(jobId, {
+          ...progressPatch,
+          pollAttempts: attempt,
+          accuracyHistory: nextAccHistory,
+          pollLogs: nextLogs,
+          pendingApiCandidate: nextCand,
           nextPollAt: tickNow + getPollDelayMs(attempt, { nearComplete: true }),
           statusMessage: formatProgressText(
             'Confirming final Lichess analysis...',
@@ -1336,27 +1739,69 @@ async function runJobTick(jobId) {
       }
 
       // 3. Complete annotated PGN export (secondary fallback when JSON export lags).
-      //    Require stability + 20s grace window so official JSON accuracy/ACPL wins when available.
+      //    Requires >= 4 identical consecutive polls AND >= 30s grace window.
       if (fetched.kind === 'pgn_complete' && fetched.result && fetched.completion) {
+        const changed = Boolean(diff.hasPrevious && diff.anyChange);
         const nextPgnCand = trackStableCandidate(
           freshJob.pendingPgnCandidate,
           fetched.completion.signature,
-          tickNow
+          tickNow,
+          changed
         );
-        if (shouldAcceptStableCandidate(nextPgnCand, tickNow, TIMING.COMPLETION_GRACE_MS)) {
+        const stableMs = tickNow - (nextPgnCand.firstSeenAt || tickNow);
+
+        if (
+          !changed &&
+          shouldAcceptStableCandidate(
+            nextPgnCand,
+            tickNow,
+            TIMING.PGN_FALLBACK_GRACE_MS,
+            TIMING.NEAR_COMPLETE_CONFIRMATIONS
+          )
+        ) {
+          const nextLogs = recordPoll(
+            'accepted',
+            'pgn_complete_stable_confirmed',
+            nextPgnCand.confirmations,
+            stableMs
+          );
+          await updateJob(jobId, {
+            ...progressPatch,
+            pollAttempts: attempt,
+            accuracyHistory: nextAccHistory,
+            pollLogs: nextLogs,
+          });
           const enriched = freshJob.pendingDomSummary
             ? mergeDomSummaryIntoResult(fetched.result, freshJob.pendingDomSummary, freshJob)
             : fetched.result;
-          await finalizeCompletedJob(jobId, enriched);
+          await finalizeCompletedJob(jobId, enriched, {
+            completionPath: 'pgn_complete_stable_fallback',
+            conditions: {
+              source: fetched.source,
+              totalPlies: fetched.completion.totalPlies,
+              analyzedPlies: fetched.completion.analyzedPlies,
+              missingEvalCount: fetched.completion.missingEvalCount,
+              domInProgress: false,
+              stableConfirmations: nextPgnCand.confirmations,
+              minRequiredConfirmations: TIMING.NEAR_COMPLETE_CONFIRMATIONS,
+              stableMs,
+              minGraceMs: TIMING.PGN_FALLBACK_GRACE_MS,
+            },
+          });
           return;
         }
+
+        const rejectReason = changed
+          ? `pgn_changed:${diff.changedFields.join(',') || 'signature'}`
+          : `awaiting_pgn_stability:${nextPgnCand.confirmations}/${TIMING.NEAR_COMPLETE_CONFIRMATIONS}:${Math.round(stableMs / 1000)}s`;
+
+        const nextLogs = recordPoll('rejected', rejectReason, nextPgnCand.confirmations, stableMs);
         await updateJob(jobId, {
+          ...progressPatch,
           pollAttempts: attempt,
+          accuracyHistory: nextAccHistory,
+          pollLogs: nextLogs,
           pendingPgnCandidate: nextPgnCand,
-          partialProgress: {
-            evaluatedCount: fetched.completion.analyzedPlies,
-            movesCount: fetched.completion.totalPlies,
-          },
           nextPollAt: tickNow + getPollDelayMs(attempt, { nearComplete: true }),
           statusMessage: formatProgressText(
             'Waiting for official Lichess JSON metrics...',
@@ -1367,28 +1812,17 @@ async function runJobTick(jobId) {
         return;
       }
 
-      // 4. Partial API/PGN response — NEVER finalize; keep polling and report progress.
-      const progressPatch = fetched.kind === 'partial' && fetched.completion
-        ? {
-            partialProgress: {
-              evaluatedCount: fetched.completion.evaluatedCount ?? fetched.completion.analyzedPlies ?? 0,
-              movesCount: fetched.completion.movesCount ?? fetched.completion.totalPlies ?? 0,
-            },
-            // New progress resets near-complete candidates.
-            pendingApiCandidate: null,
-            pendingPgnCandidate: null,
-          }
-        : {};
-
-      // Check owned tab DOM (to refresh in-progress status or capture complete phase accuracy).
+      // 4. Partial / empty / rate-limited response — NEVER finalize; keep polling and report progress.
       if (freshJob.tabId != null) {
-        await inspectOwnedTabNow(jobId);
+        await inspectOwnedTabNow(jobId, { skipImmediateTick: true });
       }
 
       const afterDom = (await getStore()).jobsById[jobId];
       if (!afterDom || afterDom.status !== 'analyzing') return;
 
-      // 5. Last-resort DOM summary fallback (ONLY after extended grace + not in progress + both sides + 20s stability).
+      const effectiveProgress = progressPatch.partialProgress || afterDom.partialProgress;
+
+      // 5. Last-resort DOM summary fallback (ONLY after extended grace + not in progress + both sides + stability).
       if (afterDom.pendingDomSummary) {
         const nextRetries = (afterDom.domApiRetries || 0) + 1;
         const candidateJob = {
@@ -1397,17 +1831,50 @@ async function runJobTick(jobId) {
           domApiRetries: nextRetries,
         };
         if (shouldFinalizeWithDomFallback(candidateJob, tickNow)) {
+          const domStableMs = tickNow - (candidateJob.domSummaryStableSince || tickNow);
+          const nextLogs = recordPoll(
+            'accepted',
+            'dom_fallback_last_resort',
+            candidateJob.domSummaryStableCount || 0,
+            domStableMs
+          );
+          await updateJob(jobId, {
+            ...progressPatch,
+            pollAttempts: attempt,
+            accuracyHistory: nextAccHistory,
+            pollLogs: nextLogs,
+          });
           await finalizeCompletedJob(
             jobId,
-            buildResultFromDomSummary(candidateJob, candidateJob.pendingDomSummary)
+            buildResultFromDomSummary(candidateJob, candidateJob.pendingDomSummary),
+            {
+              completionPath: 'dom_fallback_last_resort',
+              conditions: {
+                domAnalysisInProgress: false,
+                domApiRetries: nextRetries,
+                domApiGraceMs: tickNow - (candidateJob.domSummaryCapturedAt || tickNow),
+                domSummaryStableCount: candidateJob.domSummaryStableCount || 0,
+                domStableMs,
+                lastApiReason: fetched.completion?.reason || fetched.kind,
+              },
+            }
           );
           return;
         }
-        const effectiveProgress = progressPatch.partialProgress || afterDom.partialProgress;
+        const rejectReason = fetched.rateLimited
+          ? 'rate_limited_429'
+          : afterDom.domAnalysisInProgress
+            ? `dom_in_progress:${afterDom.domInProgressReason || 'unknown'}`
+            : (fetched.completion?.reason || fetched.kind || 'awaiting_api');
+        const nextLogs = recordPoll('rejected', rejectReason, 0, 0);
         await updateJob(jobId, {
           ...progressPatch,
           pollAttempts: attempt,
           domApiRetries: nextRetries,
+          accuracyHistory: nextAccHistory,
+          pollLogs: nextLogs,
+          pendingApiCandidate: null,
+          pendingPgnCandidate: null,
           nextPollAt: tickNow + getPollDelayMs(attempt, { rateLimited: fetched.rateLimited, hasDomSummary: true }),
           statusMessage: fetched.rateLimited
             ? 'Rate limited by Lichess — waiting before retry...'
@@ -1418,10 +1885,17 @@ async function runJobTick(jobId) {
         return;
       }
 
-      const effectiveProgress = progressPatch.partialProgress || afterDom.partialProgress;
+      const rejectReason = fetched.rateLimited
+        ? 'rate_limited_429'
+        : (fetched.completion?.reason || fetched.kind || 'no_analysis_yet');
+      const nextLogs = recordPoll('rejected', rejectReason, 0, 0);
       await updateJob(jobId, {
         ...progressPatch,
         pollAttempts: attempt,
+        accuracyHistory: nextAccHistory,
+        pollLogs: nextLogs,
+        pendingApiCandidate: null,
+        pendingPgnCandidate: null,
         nextPollAt: tickNow + getPollDelayMs(attempt, { rateLimited: fetched.rateLimited }),
         statusMessage: fetched.rateLimited
           ? 'Rate limited by Lichess — backing off...'
@@ -1668,9 +2142,14 @@ async function startAnalysisJob(payload, senderTab = null) {
       domSummaryStableSince: null,
       domSummaryStableCount: 0,
       domAnalysisInProgress: false,
+      domInProgressReason: null,
       pendingDomSummary: null,
       pendingApiCandidate: null,
       pendingPgnCandidate: null,
+      lastPollSnapshot: null,
+      pollLogs: [],
+      accuracyHistory: [],
+      finalizationReport: null,
       partialProgress: null,
       unexpectedSeenAt: null,
       notifiedStatus: null,
@@ -2532,9 +3011,36 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             msg.summary,
             msg.lichessGameId || null,
             msg.url || msg.canonicalUrl || null,
-            { analysisInProgress: Boolean(msg.analysisInProgress) }
+            {
+              analysisInProgress: Boolean(msg.analysisInProgress),
+              inProgressReason: msg.inProgressReason || null,
+            }
           );
           sendResponse({ ok: true });
+          return;
+        }
+
+        case 'GET_DIAGNOSTICS': {
+          const store = await getStore();
+          const targetId = msg.jobId || store.latestJobId;
+          const job = targetId ? store.jobsById[targetId] || null : null;
+          if (!job) {
+            sendResponse({ ok: true, diagnostics: null });
+            return;
+          }
+          sendResponse({
+            ok: true,
+            diagnostics: {
+              jobId: job.jobId,
+              sourceGameId: job.sourceGameId,
+              lichessGameId: job.lichessGameId,
+              status: job.status,
+              statusMessage: job.statusMessage,
+              finalizationReport: job.finalizationReport || null,
+              accuracyHistory: job.accuracyHistory || [],
+              pollLogs: job.pollLogs || [],
+            },
+          });
           return;
         }
 

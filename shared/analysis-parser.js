@@ -2,6 +2,7 @@
 
 import {
   cleanSan,
+  hashString,
   isLikelySan,
   normalizeResult,
   parsePgnHeaders,
@@ -186,20 +187,158 @@ function hasNumericEval(item) {
   return hasCp || hasMate;
 }
 
-function hasCompleteSideStats(sideAnalysis, { requireAccuracy = true } = {}) {
+function getPlyDepth(item, step = null) {
+  if (item && typeof item.depth === 'number' && Number.isFinite(item.depth)) return item.depth;
+  if (step && typeof step.depth === 'number' && Number.isFinite(step.depth)) return step.depth;
+  return null;
+}
+
+function getSideAccuracy(sideObj, sideAnalysis) {
+  if (sideAnalysis && typeof sideAnalysis.accuracy === 'number' && Number.isFinite(sideAnalysis.accuracy)) {
+    return sideAnalysis.accuracy;
+  }
+  if (sideObj && typeof sideObj.accuracy === 'number' && Number.isFinite(sideObj.accuracy)) {
+    return sideObj.accuracy;
+  }
+  return null;
+}
+
+function hasCompleteSideStats(sideObj, sideAnalysis, { requireAccuracy = true } = {}) {
   if (!sideAnalysis || typeof sideAnalysis !== 'object') return false;
   const hasAcpl = typeof sideAnalysis.acpl === 'number' && Number.isFinite(sideAnalysis.acpl);
   const hasCounts =
     typeof sideAnalysis.inaccuracy === 'number' && Number.isFinite(sideAnalysis.inaccuracy) &&
     typeof sideAnalysis.mistake === 'number' && Number.isFinite(sideAnalysis.mistake) &&
     typeof sideAnalysis.blunder === 'number' && Number.isFinite(sideAnalysis.blunder);
-  const hasAccuracy = typeof sideAnalysis.accuracy === 'number' && Number.isFinite(sideAnalysis.accuracy);
+  const accuracy = getSideAccuracy(sideObj, sideAnalysis);
+  const hasAccuracy = accuracy !== null;
   return hasAcpl && hasCounts && (!requireAccuracy || hasAccuracy);
 }
 
+function computeDepthStats(depths) {
+  const valid = depths.filter((d) => typeof d === 'number' && Number.isFinite(d));
+  if (valid.length === 0) {
+    return { hasDepth: false, count: 0, min: null, max: null, avg: null };
+  }
+  let min = valid[0];
+  let max = valid[0];
+  let sum = 0;
+  for (const d of valid) {
+    if (d < min) min = d;
+    if (d > max) max = d;
+    sum += d;
+  }
+  return {
+    hasDepth: true,
+    count: valid.length,
+    min,
+    max,
+    avg: Math.round((sum / valid.length) * 100) / 100,
+  };
+}
+
 /**
- * Strictly evaluate whether a Lichess JSON game export contains a complete server analysis.
- * Rejects partial Fishnet chunks, null/empty slots, and single-side summaries.
+ * Compare two poll snapshots to detect any changes in evaluations, depths, judgments,
+ * ACPL, or either player's accuracy.
+ */
+export function compareAnalysisSnapshots(prevSnapshot, currSnapshot) {
+  if (!prevSnapshot || !currSnapshot) {
+    return {
+      hasPrevious: false,
+      evalsChanged: false,
+      depthsChanged: false,
+      depthIncreased: false,
+      whiteAccuracyChanged: false,
+      blackAccuracyChanged: false,
+      whiteAccuracyDelta: null,
+      blackAccuracyDelta: null,
+      whiteAcplChanged: false,
+      blackAcplChanged: false,
+      judgmentsChanged: false,
+      evaluatedCountDelta: 0,
+      missingEvalCountDelta: 0,
+      anyChange: false,
+      changedFields: [],
+    };
+  }
+
+  const changedFields = [];
+
+  const evalsChanged =
+    prevSnapshot.evalHash !== currSnapshot.evalHash ||
+    prevSnapshot.evaluatedCount !== currSnapshot.evaluatedCount;
+  if (evalsChanged) changedFields.push('evals');
+
+  const depthsChanged =
+    prevSnapshot.depthHash !== currSnapshot.depthHash ||
+    prevSnapshot.depthStats?.min !== currSnapshot.depthStats?.min ||
+    prevSnapshot.depthStats?.max !== currSnapshot.depthStats?.max ||
+    prevSnapshot.depthStats?.avg !== currSnapshot.depthStats?.avg;
+  if (depthsChanged) changedFields.push('depths');
+
+  const prevMax = prevSnapshot.depthStats?.max;
+  const currMax = currSnapshot.depthStats?.max;
+  const prevAvg = prevSnapshot.depthStats?.avg;
+  const currAvg = currSnapshot.depthStats?.avg;
+  const prevMin = prevSnapshot.depthStats?.min;
+  const currMin = currSnapshot.depthStats?.min;
+  const depthIncreased = Boolean(
+    depthsChanged &&
+    currSnapshot.depthStats?.hasDepth &&
+    (
+      !prevSnapshot.depthStats?.hasDepth ||
+      (currMax != null && prevMax != null && currMax > prevMax) ||
+      (currAvg != null && prevAvg != null && currAvg > prevAvg) ||
+      (currMin != null && prevMin != null && currMin > prevMin)
+    )
+  );
+
+  const prevWAcc = prevSnapshot.white?.accuracy ?? null;
+  const currWAcc = currSnapshot.white?.accuracy ?? null;
+  const prevBAcc = prevSnapshot.black?.accuracy ?? null;
+  const currBAcc = currSnapshot.black?.accuracy ?? null;
+
+  const whiteAccuracyChanged = prevWAcc !== currWAcc;
+  const blackAccuracyChanged = prevBAcc !== currBAcc;
+  if (whiteAccuracyChanged) changedFields.push('white_accuracy');
+  if (blackAccuracyChanged) changedFields.push('black_accuracy');
+
+  const whiteAccuracyDelta =
+    prevWAcc != null && currWAcc != null ? Math.round((currWAcc - prevWAcc) * 100) / 100 : null;
+  const blackAccuracyDelta =
+    prevBAcc != null && currBAcc != null ? Math.round((currBAcc - prevBAcc) * 100) / 100 : null;
+
+  const whiteAcplChanged = (prevSnapshot.white?.acpl ?? null) !== (currSnapshot.white?.acpl ?? null);
+  const blackAcplChanged = (prevSnapshot.black?.acpl ?? null) !== (currSnapshot.black?.acpl ?? null);
+  if (whiteAcplChanged) changedFields.push('white_acpl');
+  if (blackAcplChanged) changedFields.push('black_acpl');
+
+  const judgmentsChanged = prevSnapshot.judgmentHash !== currSnapshot.judgmentHash;
+  if (judgmentsChanged) changedFields.push('judgments');
+
+  return {
+    hasPrevious: true,
+    evalsChanged,
+    depthsChanged,
+    depthIncreased,
+    whiteAccuracyChanged,
+    blackAccuracyChanged,
+    whiteAccuracyDelta,
+    blackAccuracyDelta,
+    whiteAcplChanged,
+    blackAcplChanged,
+    judgmentsChanged,
+    evaluatedCountDelta: (currSnapshot.evaluatedCount ?? 0) - (prevSnapshot.evaluatedCount ?? 0),
+    missingEvalCountDelta: (currSnapshot.missingEvalCount ?? 0) - (prevSnapshot.missingEvalCount ?? 0),
+    anyChange: changedFields.length > 0 || prevSnapshot.signature !== currSnapshot.signature,
+    changedFields,
+  };
+}
+
+/**
+ * Strictly evaluate whether a Lichess JSON game export contains a structurally complete
+ * server analysis, and emit a full-game snapshot covering EVERY ply's eval, depth,
+ * judgment, best move, and both players' accuracy/ACPL for cross-poll stability checks.
  */
 export function evaluateLichessAnalysisCompletion(json, fallbackPgn = '') {
   const empty = (reason) => ({
@@ -210,12 +349,20 @@ export function evaluateLichessAnalysisCompletion(json, fallbackPgn = '') {
     movesCount: 0,
     analysisLength: 0,
     evaluatedCount: 0,
+    missingEvalCount: 0,
     missingInteriorCount: 0,
     lastEvaluatedIndex: -1,
     hasBothSideStats: false,
     hasBothAccuracy: false,
     coverageRatio: 0,
+    depthStats: { hasDepth: false, count: 0, min: null, max: null, avg: null },
+    white: { acpl: null, accuracy: null, inaccuracy: null, mistake: null, blunder: null, hasStats: false, hasAccuracy: false },
+    black: { acpl: null, accuracy: null, inaccuracy: null, mistake: null, blunder: null, hasStats: false, hasAccuracy: false },
+    evalHash: '',
+    depthHash: '',
+    judgmentHash: '',
     signature: '',
+    snapshot: null,
   });
 
   if (!json || typeof json !== 'object') return empty('invalid_json');
@@ -228,30 +375,82 @@ export function evaluateLichessAnalysisCompletion(json, fallbackPgn = '') {
   const movesCount = Math.max(movesFromJson, movesFromPgn);
 
   const rawAnalysis = Array.isArray(json.analysis) ? json.analysis : [];
+  const rawSteps = Array.isArray(json.steps) ? json.steps : [];
   const analysisLength = rawAnalysis.length;
 
   let evaluatedCount = 0;
   let lastEvaluatedIndex = -1;
-  for (let i = 0; i < analysisLength; i += 1) {
-    if (hasNumericEval(rawAnalysis[i])) {
+  const evalParts = [];
+  const depthParts = [];
+  const depthValues = [];
+  const judgmentParts = [];
+
+  const maxIdx = Math.max(analysisLength, movesCount);
+  for (let i = 0; i < maxIdx; i += 1) {
+    const item = rawAnalysis[i] || null;
+    const step = rawSteps[i] || null;
+    if (hasNumericEval(item)) {
       evaluatedCount += 1;
       lastEvaluatedIndex = i;
+      evalParts.push(`${i}:${item.eval ?? ''}:${item.mate ?? ''}`);
+    } else if (i < movesCount) {
+      evalParts.push(`${i}:_`);
+    }
+
+    const depth = getPlyDepth(item, step);
+    if (depth !== null) {
+      depthValues.push(depth);
+      depthParts.push(`${i}:${depth}`);
+    }
+
+    if (item && (item.judgment?.name || item.best || item.variation)) {
+      judgmentParts.push(`${i}:${item.judgment?.name ?? ''}:${item.best ?? ''}:${item.variation ?? ''}`);
     }
   }
 
-  const whiteStats = json.players?.white?.analysis || null;
-  const blackStats = json.players?.black?.analysis || null;
-  const hasBothSideStats =
-    hasCompleteSideStats(whiteStats, { requireAccuracy: false }) &&
-    hasCompleteSideStats(blackStats, { requireAccuracy: false });
-  const hasBothAccuracy =
-    hasCompleteSideStats(whiteStats, { requireAccuracy: true }) &&
-    hasCompleteSideStats(blackStats, { requireAccuracy: true });
+  const depthStats = computeDepthStats(depthValues);
+
+  const whiteObj = json.players?.white || null;
+  const blackObj = json.players?.black || null;
+  const whiteStats = whiteObj?.analysis || null;
+  const blackStats = blackObj?.analysis || null;
+
+  const whiteAccuracy = getSideAccuracy(whiteObj, whiteStats);
+  const blackAccuracy = getSideAccuracy(blackObj, blackStats);
+
+  const whiteHasStats = hasCompleteSideStats(whiteObj, whiteStats, { requireAccuracy: false });
+  const blackHasStats = hasCompleteSideStats(blackObj, blackStats, { requireAccuracy: false });
+  const whiteHasAccuracy = hasCompleteSideStats(whiteObj, whiteStats, { requireAccuracy: true });
+  const blackHasAccuracy = hasCompleteSideStats(blackObj, blackStats, { requireAccuracy: true });
+
+  const hasBothSideStats = whiteHasStats && blackHasStats;
+  const hasBothAccuracy = whiteHasAccuracy && blackHasAccuracy;
+
+  const whiteSummary = {
+    acpl: typeof whiteStats?.acpl === 'number' ? whiteStats.acpl : null,
+    accuracy: whiteAccuracy,
+    inaccuracy: typeof whiteStats?.inaccuracy === 'number' ? whiteStats.inaccuracy : null,
+    mistake: typeof whiteStats?.mistake === 'number' ? whiteStats.mistake : null,
+    blunder: typeof whiteStats?.blunder === 'number' ? whiteStats.blunder : null,
+    hasStats: whiteHasStats,
+    hasAccuracy: whiteHasAccuracy,
+  };
+  const blackSummary = {
+    acpl: typeof blackStats?.acpl === 'number' ? blackStats.acpl : null,
+    accuracy: blackAccuracy,
+    inaccuracy: typeof blackStats?.inaccuracy === 'number' ? blackStats.inaccuracy : null,
+    mistake: typeof blackStats?.mistake === 'number' ? blackStats.mistake : null,
+    blunder: typeof blackStats?.blunder === 'number' ? blackStats.blunder : null,
+    hasStats: blackHasStats,
+    hasAccuracy: blackHasAccuracy,
+  };
 
   const hasAnyAnalysis =
     evaluatedCount > 0 ||
-    Boolean(whiteStats && typeof whiteStats.acpl === 'number') ||
-    Boolean(blackStats && typeof blackStats.acpl === 'number');
+    whiteSummary.acpl !== null ||
+    blackSummary.acpl !== null ||
+    whiteSummary.accuracy !== null ||
+    blackSummary.accuracy !== null;
 
   if (movesCount < 2) {
     return {
@@ -262,16 +461,22 @@ export function evaluateLichessAnalysisCompletion(json, fallbackPgn = '') {
       lastEvaluatedIndex,
       hasBothSideStats,
       hasBothAccuracy,
+      depthStats,
+      white: whiteSummary,
+      black: blackSummary,
     };
   }
 
-  // Lichess may omit the very last ply on terminal positions (checkmate/stalemate/final move),
-  // so a full analysis has at least (movesCount - 1) real evaluated plies.
-  const minRequiredPlies = movesCount - 1;
+  // Count missing evals across the full game AND strictly across interior plies (0 .. N-2).
+  let missingEvalCount = 0;
   let missingInteriorCount = 0;
-  for (let i = 0; i < minRequiredPlies; i += 1) {
+  const minRequiredPlies = movesCount - 1;
+  for (let i = 0; i < movesCount; i += 1) {
     if (!hasNumericEval(rawAnalysis[i])) {
-      missingInteriorCount += 1;
+      missingEvalCount += 1;
+      if (i < minRequiredPlies) {
+        missingInteriorCount += 1;
+      }
     }
   }
 
@@ -282,24 +487,59 @@ export function evaluateLichessAnalysisCompletion(json, fallbackPgn = '') {
     lastEval && typeof lastEval.mate === 'number' && Math.abs(lastEval.mate) <= 1
   );
 
-  // Build a deterministic signature so stability checks detect when Fishnet stops updating.
+  // Hash EVERY ply's eval/mate, depth, and judgment/best/variation so any interior change
+  // immediately breaks stability even if rounded ACPL/accuracy stay unchanged.
+  const evalHash = hashString(evalParts.join(','));
+  const depthHash = depthParts.length > 0 ? hashString(depthParts.join(',')) : 'none';
+  const judgmentHash = judgmentParts.length > 0 ? hashString(judgmentParts.join(',')) : 'none';
+
   const signature = [
     movesCount,
     evaluatedCount,
+    missingEvalCount,
     lastEvaluatedIndex,
-    whiteStats?.acpl ?? 'na',
-    blackStats?.acpl ?? 'na',
-    whiteStats?.accuracy ?? 'na',
-    blackStats?.accuracy ?? 'na',
-    whiteStats?.inaccuracy ?? 'na',
-    whiteStats?.mistake ?? 'na',
-    whiteStats?.blunder ?? 'na',
-    blackStats?.inaccuracy ?? 'na',
-    blackStats?.mistake ?? 'na',
-    blackStats?.blunder ?? 'na',
-    lastEval?.eval ?? 'na',
-    lastEval?.mate ?? 'na',
+    whiteSummary.acpl ?? 'na',
+    blackSummary.acpl ?? 'na',
+    whiteSummary.accuracy ?? 'na',
+    blackSummary.accuracy ?? 'na',
+    whiteSummary.inaccuracy ?? 'na',
+    whiteSummary.mistake ?? 'na',
+    whiteSummary.blunder ?? 'na',
+    blackSummary.inaccuracy ?? 'na',
+    blackSummary.mistake ?? 'na',
+    blackSummary.blunder ?? 'na',
+    evalHash,
+    depthHash,
+    judgmentHash,
   ].join('|');
+
+  const snapshot = {
+    source: 'json',
+    movesCount,
+    evaluatedCount,
+    missingEvalCount,
+    missingInteriorCount,
+    lastEvaluatedIndex,
+    depthStats,
+    white: {
+      acpl: whiteSummary.acpl,
+      accuracy: whiteSummary.accuracy,
+      inaccuracy: whiteSummary.inaccuracy,
+      mistake: whiteSummary.mistake,
+      blunder: whiteSummary.blunder,
+    },
+    black: {
+      acpl: blackSummary.acpl,
+      accuracy: blackSummary.accuracy,
+      inaccuracy: blackSummary.inaccuracy,
+      mistake: blackSummary.mistake,
+      blunder: blackSummary.blunder,
+    },
+    evalHash,
+    depthHash,
+    judgmentHash,
+    signature,
+  };
 
   if (!hasAnyAnalysis) {
     return {
@@ -310,17 +550,27 @@ export function evaluateLichessAnalysisCompletion(json, fallbackPgn = '') {
       movesCount,
       analysisLength,
       evaluatedCount,
+      missingEvalCount,
       missingInteriorCount,
       lastEvaluatedIndex,
       hasBothSideStats,
       hasBothAccuracy,
       coverageRatio,
+      depthStats,
+      white: whiteSummary,
+      black: blackSummary,
+      evalHash,
+      depthHash,
+      judgmentHash,
       signature,
+      snapshot,
     };
   }
 
-  // Strict completion: both players have complete stats + accuracy, every ply up to N-1 is evaluated
-  // with zero interior gaps, and the end of the game is covered.
+  // Structural completeness: both players have complete stats + accuracy, every ply up to N-1
+  // has a numeric eval/mate with zero interior gaps, and the end of the game is covered.
+  // NOTE: Caller MUST still enforce multi-poll stability + DOM check + grace window because
+  // Lichess has no definitive `analysisComplete` boolean and can update evals/depths after this.
   const allPliesCovered =
     evaluatedCount >= minRequiredPlies &&
     missingInteriorCount === 0 &&
@@ -331,22 +581,27 @@ export function evaluateLichessAnalysisCompletion(json, fallbackPgn = '') {
       complete: true,
       nearComplete: false,
       hasAnyAnalysis: true,
-      reason: 'complete',
+      reason: 'structurally_complete',
       movesCount,
       analysisLength,
       evaluatedCount,
+      missingEvalCount,
       missingInteriorCount: 0,
       lastEvaluatedIndex,
       hasBothSideStats: true,
       hasBothAccuracy: true,
       coverageRatio,
+      depthStats,
+      white: whiteSummary,
+      black: blackSummary,
+      evalHash,
+      depthHash,
+      judgmentHash,
       signature,
+      snapshot,
     };
   }
 
-  // Near-complete: either all plies are evaluated with both stats (accuracy omitted on ultra-short game),
-  // OR at most 1-2 trailing plies are missing with >=95% coverage (e.g. forced mate/final move).
-  // Caller MUST wait for stability across polls + grace period before finalizing nearComplete.
   const allowedTrailingShortfall =
     endsAtTerminalMate
       ? evaluatedCount >= Math.max(2, movesCount - 2)
@@ -371,66 +626,158 @@ export function evaluateLichessAnalysisCompletion(json, fallbackPgn = '') {
     movesCount,
     analysisLength,
     evaluatedCount,
+    missingEvalCount,
     missingInteriorCount,
     lastEvaluatedIndex,
     hasBothSideStats,
     hasBothAccuracy,
     coverageRatio,
+    depthStats,
+    white: whiteSummary,
+    black: blackSummary,
+    evalHash,
+    depthHash,
+    judgmentHash,
     signature,
+    snapshot,
   };
 }
 
 /**
- * Determine whether a Lichess JSON export contains strictly complete server computer analysis.
+ * Determine whether a Lichess JSON export contains structurally complete server computer analysis.
  */
 export function isLichessAnalysisComplete(json, fallbackPgn = '') {
   return evaluateLichessAnalysisCompletion(json, fallbackPgn).complete;
 }
 
 /**
- * Evaluate whether an annotated Lichess PGN export (`[%eval]`) covers the entire game.
+ * Evaluate whether an annotated Lichess PGN export (`[%eval]`) covers the entire game,
+ * including a full per-ply eval/judgment hash and player accuracy/ACPL snapshot.
  */
 export function evaluateAnnotatedPgnCompletion(parsedPgn, expectedPlies = 0) {
   if (!parsedPgn || typeof parsedPgn !== 'object' || !Array.isArray(parsedPgn.evalSeries)) {
-    return { complete: false, reason: 'invalid_pgn_analysis', analyzedPlies: 0, totalPlies: 0, missingInteriorCount: 0 };
+    return {
+      complete: false,
+      reason: 'invalid_pgn_analysis',
+      analyzedPlies: 0,
+      totalPlies: 0,
+      missingEvalCount: 0,
+      missingInteriorCount: 0,
+      lastEvaluatedIndex: -1,
+      depthStats: { hasDepth: false, count: 0, min: null, max: null, avg: null },
+      signature: '',
+      snapshot: null,
+    };
   }
   const series = parsedPgn.evalSeries;
   const totalPlies = Math.max(series.length, expectedPlies || 0);
   if (totalPlies < 2) {
-    return { complete: false, reason: 'insufficient_moves', analyzedPlies: parsedPgn.analyzedPlies || 0, totalPlies, missingInteriorCount: 0 };
+    return {
+      complete: false,
+      reason: 'insufficient_moves',
+      analyzedPlies: parsedPgn.analyzedPlies || 0,
+      totalPlies,
+      missingEvalCount: totalPlies,
+      missingInteriorCount: totalPlies,
+      lastEvaluatedIndex: -1,
+      depthStats: { hasDepth: false, count: 0, min: null, max: null, avg: null },
+      signature: '',
+      snapshot: null,
+    };
   }
 
   const minRequiredPlies = totalPlies - 1;
   let analyzedPlies = 0;
+  let missingEvalCount = 0;
   let missingInteriorCount = 0;
   let lastEvaluatedIndex = -1;
+  const evalParts = [];
+  const judgmentParts = [];
 
-  for (let i = 0; i < series.length; i += 1) {
-    const entry = series[i];
+  for (let i = 0; i < totalPlies; i += 1) {
+    const entry = series[i] || null;
     const hasEval =
-      (typeof entry?.evalCp === 'number' && Number.isFinite(entry.evalCp)) ||
-      (typeof entry?.mate === 'number' && Number.isFinite(entry.mate));
+      entry &&
+      ((typeof entry.evalCp === 'number' && Number.isFinite(entry.evalCp)) ||
+        (typeof entry.mate === 'number' && Number.isFinite(entry.mate)));
     if (hasEval) {
       analyzedPlies += 1;
       lastEvaluatedIndex = i;
-    } else if (i < minRequiredPlies) {
-      missingInteriorCount += 1;
+      evalParts.push(`${i}:${entry.evalCp ?? ''}:${entry.mate ?? ''}`);
+    } else {
+      missingEvalCount += 1;
+      if (i < minRequiredPlies) {
+        missingInteriorCount += 1;
+      }
+      evalParts.push(`${i}:_`);
+    }
+    if (entry && (entry.judgment || entry.bestSan)) {
+      judgmentParts.push(`${i}:${entry.judgment ?? ''}:${entry.bestSan ?? ''}`);
     }
   }
-  if (series.length < minRequiredPlies) {
-    missingInteriorCount += minRequiredPlies - series.length;
-  }
+
+  const evalHash = hashString(evalParts.join(','));
+  const judgmentHash = judgmentParts.length > 0 ? hashString(judgmentParts.join(',')) : 'none';
+  const depthStats = { hasDepth: false, count: 0, min: null, max: null, avg: null };
+  const w = parsedPgn.players?.white || {};
+  const b = parsedPgn.players?.black || {};
+
+  const signature = [
+    totalPlies,
+    analyzedPlies,
+    missingEvalCount,
+    lastEvaluatedIndex,
+    w.acpl ?? 'na',
+    b.acpl ?? 'na',
+    w.accuracy ?? 'na',
+    b.accuracy ?? 'na',
+    evalHash,
+    judgmentHash,
+  ].join('|');
+
+  const snapshot = {
+    source: 'pgn',
+    movesCount: totalPlies,
+    evaluatedCount: analyzedPlies,
+    missingEvalCount,
+    missingInteriorCount,
+    lastEvaluatedIndex,
+    depthStats,
+    white: {
+      acpl: w.acpl ?? null,
+      accuracy: w.accuracy ?? null,
+      inaccuracy: w.inaccuracy ?? null,
+      mistake: w.mistake ?? null,
+      blunder: w.blunder ?? null,
+    },
+    black: {
+      acpl: b.acpl ?? null,
+      accuracy: b.accuracy ?? null,
+      inaccuracy: b.inaccuracy ?? null,
+      mistake: b.mistake ?? null,
+      blunder: b.blunder ?? null,
+    },
+    evalHash,
+    depthHash: 'none',
+    judgmentHash,
+    signature,
+  };
 
   const tailCovered = lastEvaluatedIndex >= Math.max(0, totalPlies - 2);
   const complete = analyzedPlies >= minRequiredPlies && missingInteriorCount === 0 && tailCovered;
   return {
     complete,
-    reason: complete ? 'complete' : missingInteriorCount > 0 ? 'partial_eval_coverage' : 'incomplete_evals',
+    reason: complete ? 'structurally_complete_pgn' : missingInteriorCount > 0 ? 'partial_eval_coverage' : 'incomplete_evals',
     analyzedPlies,
     totalPlies,
+    missingEvalCount,
     missingInteriorCount,
     lastEvaluatedIndex,
-    signature: `${totalPlies}|${analyzedPlies}|${lastEvaluatedIndex}|${parsedPgn.players?.white?.acpl ?? 'na'}|${parsedPgn.players?.black?.acpl ?? 'na'}`,
+    depthStats,
+    evalHash,
+    judgmentHash,
+    signature,
+    snapshot,
   };
 }
 
@@ -448,6 +795,7 @@ export function parseLichessGameJson(json, fallbackPgn = '') {
       : fallbackMoves;
 
   const rawAnalysis = Array.isArray(json.analysis) ? json.analysis : [];
+  const rawSteps = Array.isArray(json.steps) ? json.steps : [];
   const evalSeries = [];
   let prevCp = INITIAL_EVAL_CP;
   let prevMate = null;
@@ -458,6 +806,7 @@ export function parseLichessGameJson(json, fallbackPgn = '') {
     const moveNumber = Math.floor(i / 2) + 1;
     const ply = i + 1;
     const item = rawAnalysis[i] || null;
+    const depth = getPlyDepth(item, rawSteps[i] || null);
 
     const evalCp = item && typeof item.eval === 'number' ? item.eval : null;
     const mate = item && typeof item.mate === 'number' ? item.mate : null;
@@ -481,6 +830,7 @@ export function parseLichessGameJson(json, fallbackPgn = '') {
       san,
       evalCp,
       mate,
+      ...(depth !== null ? { depth } : {}),
       prevDisplayEval: prevEvalDisplay,
       displayEval,
       norm: hasEval ? evalToNormalized(evalCp, mate) : evalToNormalized(prevCp, prevMate),

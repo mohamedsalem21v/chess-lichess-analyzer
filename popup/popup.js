@@ -603,6 +603,19 @@ document.getElementById('link-lichess-login').addEventListener('click', (e) => {
   e.preventDefault();
   openUrl('https://lichess.org/login');
 });
+document.getElementById('btn-copy-diagnostics').addEventListener('click', async () => {
+  const res = await chrome.runtime.sendMessage({ type: 'GET_DIAGNOSTICS' });
+  if (!res?.ok || !res.diagnostics) {
+    showToast('No diagnostic log recorded yet');
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(JSON.stringify(res.diagnostics, null, 2));
+    showToast('Diagnostic log copied to clipboard');
+  } catch {
+    showToast('Clipboard write failed');
+  }
+});
 
 // Live updates while popup is open.
 chrome.runtime.onMessage.addListener((msg) => {

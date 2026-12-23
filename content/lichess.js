@@ -310,20 +310,29 @@
     return null;
   }
 
-  function isAnalysisInProgress() {
-    // Check visible progress bars / spinners inside Lichess analysis containers.
+  function getAnalysisInProgressReason() {
     const scope =
       document.querySelector('.analyse__underboard') ||
       document.querySelector('.game-analysis') ||
       document.querySelector('main') ||
       document;
 
-    if (
-      scope.querySelector(
-        'progress, [role="progressbar"], .analysis__progress, .future-game-analysis .spinner, .advice-summary .spinner, .game-analysis .spinner'
-      )
-    ) {
-      return true;
+    const progressSelectors = [
+      'progress',
+      '[role="progressbar"]',
+      '.analysis__progress',
+      '.analysis-progress',
+      '.server-eval-pending',
+      '.future-game-analysis .spinner',
+      '.advice-summary .spinner',
+      '.game-analysis .spinner',
+      '.analyse__underboard [aria-busy="true"]',
+      '.game-analysis [aria-busy="true"]',
+    ];
+    for (const sel of progressSelectors) {
+      if (scope.querySelector(sel)) {
+        return `selector:${sel}`;
+      }
     }
 
     const bannerSelectors = [
@@ -333,21 +342,42 @@
       '.analyse__underboard .panel',
       '.advice-summary__status',
       '.advice-summary__progress',
+      '.analyse__tools .status',
     ];
     for (const sel of bannerSelectors) {
       const el = document.querySelector(sel);
       if (!el) continue;
       const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
       if (
-        /\b(?:analysing|analyzing|in progress|queued|waiting for fishnet|computing|pending)\b/i.test(
+        /\b(?:analysing|analyzing|in progress|queued|waiting for fishnet|computing|pending|remaining)\b/i.test(
           txt
-        )
+        ) ||
+        /\b\d+\s*\/\s*\d+\s*(?:moves?|plies?|positions?)\b/i.test(txt)
       ) {
-        return true;
+        return `banner:${sel}:${txt.slice(0, 80)}`;
       }
     }
 
-    return false;
+    // Check if the "Request a computer analysis" button exists and is disabled/busy.
+    const buttons = Array.from(
+      document.querySelectorAll('button, input[type="submit"], a.button')
+    );
+    const busyReqBtn = buttons.find((el) => {
+      const label = (el.textContent || el.value || '').trim();
+      return (
+        /analysing|analyzing|requesting.*analysis/i.test(label) ||
+        (/request a computer analysis/i.test(label) && (el.disabled || el.getAttribute('aria-busy') === 'true'))
+      );
+    });
+    if (busyReqBtn) {
+      return `button:${(busyReqBtn.textContent || busyReqBtn.value || '').trim().slice(0, 60)}`;
+    }
+
+    return null;
+  }
+
+  function isAnalysisInProgress() {
+    return Boolean(getAnalysisInProgressReason());
   }
 
   function hasCompleteDomSummary(summary) {
@@ -402,9 +432,10 @@
 
     const summary = extractDomSummary();
     if (summary) {
-      const analysisInProgress = isAnalysisInProgress();
+      const inProgressReason = getAnalysisInProgressReason();
+      const analysisInProgress = Boolean(inProgressReason);
       const complete = !analysisInProgress && hasCompleteDomSummary(summary);
-      const hash = JSON.stringify({ summary, analysisInProgress });
+      const hash = JSON.stringify({ summary, analysisInProgress, inProgressReason });
       if (forceSummary || hash !== lastReportedSummaryHash) {
         lastReportedSummaryHash = hash;
         chrome.runtime.sendMessage({
@@ -415,6 +446,7 @@
           lichessGameId: gameId,
           summary,
           analysisInProgress,
+          inProgressReason,
           summaryComplete: complete,
         }, handleReply);
       }
@@ -581,14 +613,15 @@
       const summary = extractDomSummary();
       const requestState = detectRequestButtonState();
       const challenge = detectBotChallenge();
-      const analysisInProgress = isAnalysisInProgress();
+      const inProgressReason = getAnalysisInProgressReason();
+      const analysisInProgress = Boolean(inProgressReason);
       const summaryComplete = Boolean(summary && !analysisInProgress && hasCompleteDomSummary(summary));
       if (msg.stop) {
         stopMonitoring();
       } else if (msg.jobId) {
         activeMonitorJobId = msg.jobId;
         if (summary) {
-          lastReportedSummaryHash = JSON.stringify({ summary, analysisInProgress });
+          lastReportedSummaryHash = JSON.stringify({ summary, analysisInProgress, inProgressReason });
         }
       }
       sendResponse({
@@ -598,6 +631,7 @@
         lichessGameId: gameId,
         summary,
         analysisInProgress,
+        inProgressReason,
         summaryComplete,
         requestState,
         challenge,

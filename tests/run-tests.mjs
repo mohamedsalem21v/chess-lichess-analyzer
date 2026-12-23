@@ -15,6 +15,7 @@ import {
 } from '../shared/pgn-utils.js';
 
 import {
+  compareAnalysisSnapshots,
   cpToWinPercent,
   evaluateAnnotatedPgnCompletion,
   evaluateLichessAnalysisCompletion,
@@ -393,8 +394,9 @@ run('canSafelyCloseTab protects pre-existing, active, visited, and user-action t
 run('getPollDelayMs, shouldFinalizeWithDomFallback, isJobTimedOut, shouldNotifyUser', () => {
   assert(getPollDelayMs(1) < getPollDelayMs(12), 'backoff increases with attempts');
   assertEqual(getPollDelayMs(2, { rateLimited: true }), TIMING.RATE_LIMIT_DELAY_MS, '429 backoff');
-  assertEqual(getPollDelayMs(10, { hasDomSummary: true }), 5000, 'moderate retry while awaiting API');
-  assertEqual(getPollDelayMs(10, { nearComplete: true }), 5000, 'moderate retry while confirming stability');
+  assertEqual(getPollDelayMs(10, { hasDomSummary: true }), 6000, 'moderate retry while awaiting API');
+  assertEqual(getPollDelayMs(10, { nearComplete: true }), TIMING.STABILITY_POLL_DELAY_MS, 'stability poll delay while confirming');
+  assertEqual(getPollDelayMs(10, { confirmingStability: true }), TIMING.STABILITY_POLL_DELAY_MS, 'stability poll delay for complete candidates');
 
   const now = 1_000_000;
   const fullDom = { white: { acpl: 25, accuracy: 86 }, black: { acpl: 42, accuracy: 78 } };
@@ -450,10 +452,12 @@ run('getPollDelayMs, shouldFinalizeWithDomFallback, isJobTimedOut, shouldNotifyU
     'finalizes fallback only after grace, retries, complete both sides, no progress flag, and stability'
   );
 
-  // Near-complete / PGN stability check.
-  assert(!shouldAcceptStableCandidate({ signature: 'a', confirmations: 1, firstSeenAt: now - 30_000 }, now), 'needs >=2 confirmations');
-  assert(!shouldAcceptStableCandidate({ signature: 'a', confirmations: 3, firstSeenAt: now - 5_000 }, now), 'needs >=20s grace window');
-  assert(shouldAcceptStableCandidate({ signature: 'a', confirmations: 2, firstSeenAt: now - TIMING.COMPLETION_GRACE_MS }, now), 'accepts stable candidate after grace + confirmations');
+  // Near-complete / PGN stability check (default requires 3 confirmations for strict, 4 for fallback).
+  assert(!shouldAcceptStableCandidate({ signature: 'a', confirmations: 2, firstSeenAt: now - 30_000 }, now), 'strict needs >=3 confirmations');
+  assert(!shouldAcceptStableCandidate({ signature: 'a', confirmations: 3, firstSeenAt: now - 5_000 }, now), 'strict needs >=20s grace window');
+  assert(shouldAcceptStableCandidate({ signature: 'a', confirmations: 3, firstSeenAt: now - TIMING.COMPLETION_GRACE_MS }, now), 'accepts stable candidate after 3 confirmations + 20s grace');
+  assert(!shouldAcceptStableCandidate({ signature: 'a', confirmations: 3, firstSeenAt: now - TIMING.NEAR_COMPLETE_GRACE_MS }, now, TIMING.NEAR_COMPLETE_GRACE_MS, TIMING.NEAR_COMPLETE_CONFIRMATIONS), 'near-complete needs >=4 confirmations');
+  assert(shouldAcceptStableCandidate({ signature: 'a', confirmations: 4, firstSeenAt: now - TIMING.NEAR_COMPLETE_GRACE_MS }, now, TIMING.NEAR_COMPLETE_GRACE_MS, TIMING.NEAR_COMPLETE_CONFIRMATIONS), 'near-complete accepts after 4 confirmations + 30s');
 
   assertEqual(isJobTimedOut({ status: 'waiting_redirect', submittedAt: now - 1000 }, now), null, 'redirect not timed out');
   assert(isJobTimedOut({ status: 'waiting_redirect', submittedAt: now - TIMING.REDIRECT_TIMEOUT_MS - 1 }, now)?.timedOut, 'redirect timed out');
@@ -568,6 +572,104 @@ run('canSafelyCloseTab allows closing non-primary owned tab (multi-tab cleanup)'
     }),
     'allows closing initial /paste tab even when job.tabId moved to spawned game tab 11'
   );
+});
+
+run('compareAnalysisSnapshots catches interior eval changes, depth increases, and accuracy shifts', () => {
+  const moves = 'e4 e5 Nf3 Nc6 Bc4 Nf6 d3 Bc5';
+  const statsA = { inaccuracy: 0, mistake: 0, blunder: 0, acpl: 18, accuracy: 91.2 };
+
+  const shallow = evaluateLichessAnalysisCompletion({
+    moves,
+    players: { white: { analysis: statsA }, black: { analysis: statsA } },
+    analysis: [
+      { eval: 20, depth: 12 },
+      { eval: 15, depth: 12 },
+      { eval: 25, depth: 12 },
+      { eval: 10, depth: 12 },
+      { eval: 30, depth: 12 },
+      { eval: 18, depth: 12 },
+      { eval: 22, depth: 12 },
+      { eval: 14, depth: 12 },
+    ],
+  });
+
+  // Same evals, same accuracy, same ACPL — only depth increased!
+  const deeper = evaluateLichessAnalysisCompletion({
+    moves,
+    players: { white: { analysis: statsA }, black: { analysis: statsA } },
+    analysis: [
+      { eval: 20, depth: 12 },
+      { eval: 15, depth: 12 },
+      { eval: 25, depth: 20 },
+      { eval: 10, depth: 18 },
+      { eval: 30, depth: 12 },
+      { eval: 18, depth: 12 },
+      { eval: 22, depth: 12 },
+      { eval: 14, depth: 12 },
+    ],
+  });
+
+  const depthDiff = compareAnalysisSnapshots(shallow.snapshot, deeper.snapshot);
+  assert(depthDiff.anyChange, 'depth increase marks snapshot changed');
+  assert(depthDiff.depthsChanged && depthDiff.depthIncreased, 'flags depthsChanged and depthIncreased');
+  assert(!depthDiff.evalsChanged, 'evals unchanged in pure depth test');
+  assertEqual(deeper.depthStats.max, 20, 'tracks max depth');
+  assert(deeper.depthStats.avg > shallow.depthStats.avg, 'tracks increased avg depth');
+
+  // Same lastEval, same count, same rounded ACPL/accuracy — interior eval changed!
+  const interiorChanged = evaluateLichessAnalysisCompletion({
+    moves,
+    players: { white: { analysis: statsA }, black: { analysis: statsA } },
+    analysis: [
+      { eval: 20, depth: 20 },
+      { eval: 15, depth: 20 },
+      { eval: 95, depth: 20 }, // interior eval changed drastically
+      { eval: 10, depth: 20 },
+      { eval: 30, depth: 20 },
+      { eval: 18, depth: 20 },
+      { eval: 22, depth: 20 },
+      { eval: 14, depth: 20 },
+    ],
+  });
+  const evalDiff = compareAnalysisSnapshots(deeper.snapshot, interiorChanged.snapshot);
+  assert(evalDiff.anyChange && evalDiff.evalsChanged, 'detects interior eval change even with identical accuracy/ACPL/lastEval');
+
+  // Accuracy changed for Black only -> flagged!
+  const accChanged = evaluateLichessAnalysisCompletion({
+    moves,
+    players: {
+      white: { analysis: statsA },
+      black: { analysis: { ...statsA, accuracy: 88.7 } },
+    },
+    analysis: [
+      { eval: 20, depth: 20 },
+      { eval: 15, depth: 20 },
+      { eval: 95, depth: 20 },
+      { eval: 10, depth: 20 },
+      { eval: 30, depth: 20 },
+      { eval: 18, depth: 20 },
+      { eval: 22, depth: 20 },
+      { eval: 14, depth: 20 },
+    ],
+  });
+  const accDiff = compareAnalysisSnapshots(interiorChanged.snapshot, accChanged.snapshot);
+  assert(accDiff.anyChange && !accDiff.whiteAccuracyChanged && accDiff.blackAccuracyChanged, 'detects Black accuracy change');
+  assertEqual(accDiff.blackAccuracyDelta, -2.5, 'records exact Black accuracy delta');
+
+  // Accuracy placed on players.white.accuracy (top-level) is also recognized.
+  const topLevelAcc = evaluateLichessAnalysisCompletion({
+    moves,
+    players: {
+      white: { accuracy: 92.4, analysis: { inaccuracy: 0, mistake: 0, blunder: 0, acpl: 18 } },
+      black: { accuracy: 88.7, analysis: { inaccuracy: 0, mistake: 0, blunder: 0, acpl: 22 } },
+    },
+    analysis: [
+      { eval: 20 }, { eval: 15 }, { eval: 25 }, { eval: 10 },
+      { eval: 30 }, { eval: 18 }, { eval: 22 }, { eval: 14 },
+    ],
+  });
+  assert(topLevelAcc.complete && topLevelAcc.hasBothAccuracy, 'supports top-level players.{color}.accuracy');
+  assertEqual(topLevelAcc.white.accuracy, 92.4, 'reads top-level White accuracy');
 });
 
 print(`\nTotal assertions passed: ${passed}, failed: ${failed}`);
