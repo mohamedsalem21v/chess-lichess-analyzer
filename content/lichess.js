@@ -310,6 +310,57 @@
     return null;
   }
 
+  function isAnalysisInProgress() {
+    // Check visible progress bars / spinners inside Lichess analysis containers.
+    const scope =
+      document.querySelector('.analyse__underboard') ||
+      document.querySelector('.game-analysis') ||
+      document.querySelector('main') ||
+      document;
+
+    if (
+      scope.querySelector(
+        'progress, [role="progressbar"], .analysis__progress, .future-game-analysis .spinner, .advice-summary .spinner, .game-analysis .spinner'
+      )
+    ) {
+      return true;
+    }
+
+    const bannerSelectors = [
+      '.future-game-analysis',
+      '.game-analysis__status',
+      '.analyse__underboard .message',
+      '.analyse__underboard .panel',
+      '.advice-summary__status',
+      '.advice-summary__progress',
+    ];
+    for (const sel of bannerSelectors) {
+      const el = document.querySelector(sel);
+      if (!el) continue;
+      const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (
+        /\b(?:analysing|analyzing|in progress|queued|waiting for fishnet|computing|pending)\b/i.test(
+          txt
+        )
+      ) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  function hasCompleteDomSummary(summary) {
+    if (!summary || typeof summary !== 'object') return false;
+    const okSide = (s) =>
+      Boolean(
+        s &&
+        typeof s.acpl === 'number' && Number.isFinite(s.acpl) &&
+        typeof s.accuracy === 'number' && Number.isFinite(s.accuracy)
+      );
+    return okSide(summary.white) && okSide(summary.black);
+  }
+
   function reportCurrentState(jobId, forceSummary = false) {
     if (!jobId) return;
     const handleReply = (res) => {
@@ -351,7 +402,9 @@
 
     const summary = extractDomSummary();
     if (summary) {
-      const hash = JSON.stringify(summary);
+      const analysisInProgress = isAnalysisInProgress();
+      const complete = !analysisInProgress && hasCompleteDomSummary(summary);
+      const hash = JSON.stringify({ summary, analysisInProgress });
       if (forceSummary || hash !== lastReportedSummaryHash) {
         lastReportedSummaryHash = hash;
         chrome.runtime.sendMessage({
@@ -361,6 +414,8 @@
           canonicalUrl: getCanonicalUrl(),
           lichessGameId: gameId,
           summary,
+          analysisInProgress,
+          summaryComplete: complete,
         }, handleReply);
       }
       return;
@@ -526,12 +581,14 @@
       const summary = extractDomSummary();
       const requestState = detectRequestButtonState();
       const challenge = detectBotChallenge();
+      const analysisInProgress = isAnalysisInProgress();
+      const summaryComplete = Boolean(summary && !analysisInProgress && hasCompleteDomSummary(summary));
       if (msg.stop) {
         stopMonitoring();
       } else if (msg.jobId) {
         activeMonitorJobId = msg.jobId;
         if (summary) {
-          lastReportedSummaryHash = JSON.stringify(summary);
+          lastReportedSummaryHash = JSON.stringify({ summary, analysisInProgress });
         }
       }
       sendResponse({
@@ -540,6 +597,8 @@
         canonicalUrl: getCanonicalUrl(),
         lichessGameId: gameId,
         summary,
+        analysisInProgress,
+        summaryComplete,
         requestState,
         challenge,
       });

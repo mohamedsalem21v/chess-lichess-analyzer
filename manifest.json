@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Chess.com → Lichess Analyzer",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Automatically submits finished Chess.com games to Lichess computer analysis (lichess.org/paste) and displays accuracy, blunders, mistakes, eval graph, and key moments.",
   "minimum_chrome_version": "109",
   "icons": {

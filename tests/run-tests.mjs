@@ -16,6 +16,8 @@ import {
 
 import {
   cpToWinPercent,
+  evaluateAnnotatedPgnCompletion,
+  evaluateLichessAnalysisCompletion,
   formatEval,
   formatSummaryText,
   isLichessAnalysisComplete,
@@ -29,8 +31,11 @@ import {
   canSafelyCloseTab,
   canTransitionJobStatus,
   classifyLichessTabUrl,
+  getOwnedTabIdsForJob,
   getPollDelayMs,
+  isDomSummaryComplete,
   isJobTimedOut,
+  shouldAcceptStableCandidate,
   shouldFinalizeWithDomFallback,
   shouldNotifyUser,
 } from '../shared/tab-lifecycle.js';
@@ -388,12 +393,67 @@ run('canSafelyCloseTab protects pre-existing, active, visited, and user-action t
 run('getPollDelayMs, shouldFinalizeWithDomFallback, isJobTimedOut, shouldNotifyUser', () => {
   assert(getPollDelayMs(1) < getPollDelayMs(12), 'backoff increases with attempts');
   assertEqual(getPollDelayMs(2, { rateLimited: true }), TIMING.RATE_LIMIT_DELAY_MS, '429 backoff');
-  assertEqual(getPollDelayMs(10, { hasDomSummary: true }), 3500, 'short grace retry on DOM summary');
+  assertEqual(getPollDelayMs(10, { hasDomSummary: true }), 5000, 'moderate retry while awaiting API');
+  assertEqual(getPollDelayMs(10, { nearComplete: true }), 5000, 'moderate retry while confirming stability');
 
   const now = 1_000_000;
-  assert(!shouldFinalizeWithDomFallback({ pendingDomSummary: { white: {} }, domSummaryCapturedAt: now - 2000, domApiRetries: 1 }, now), 'waits for API during grace window');
-  assert(shouldFinalizeWithDomFallback({ pendingDomSummary: { white: {} }, domSummaryCapturedAt: now - TIMING.DOM_API_GRACE_MS, domApiRetries: 1 }, now), 'falls back after grace window');
-  assert(shouldFinalizeWithDomFallback({ pendingDomSummary: { white: {} }, domSummaryCapturedAt: now - 1000, domApiRetries: TIMING.MAX_DOM_API_RETRIES }, now), 'falls back after max retries');
+  const fullDom = { white: { acpl: 25, accuracy: 86 }, black: { acpl: 42, accuracy: 78 } };
+  const oneSideDom = { white: { acpl: 25, accuracy: 86 }, black: null };
+
+  assert(!isDomSummaryComplete(oneSideDom), 'one-side DOM summary is incomplete');
+  assert(isDomSummaryComplete(fullDom), 'both-side DOM summary with acpl+accuracy is complete');
+
+  // Cannot finalize early (12s is no longer enough), cannot finalize while analyzing,
+  // cannot finalize if one side missing or unstable.
+  assert(
+    !shouldFinalizeWithDomFallback({
+      pendingDomSummary: fullDom,
+      domAnalysisInProgress: false,
+      domSummaryCapturedAt: now - 12_000,
+      domSummaryStableSince: now - 12_000,
+      domSummaryStableCount: 3,
+      domApiRetries: 6,
+    }, now),
+    'does not finalize before extended DOM_API_GRACE_MS'
+  );
+  assert(
+    !shouldFinalizeWithDomFallback({
+      pendingDomSummary: fullDom,
+      domAnalysisInProgress: true,
+      domSummaryCapturedAt: now - TIMING.DOM_API_GRACE_MS - 1000,
+      domSummaryStableSince: now - TIMING.COMPLETION_GRACE_MS - 1000,
+      domSummaryStableCount: 5,
+      domApiRetries: 10,
+    }, now),
+    'never finalizes while DOM shows analysis in progress'
+  );
+  assert(
+    !shouldFinalizeWithDomFallback({
+      pendingDomSummary: oneSideDom,
+      domAnalysisInProgress: false,
+      domSummaryCapturedAt: now - TIMING.DOM_API_GRACE_MS - 1000,
+      domSummaryStableSince: now - TIMING.COMPLETION_GRACE_MS - 1000,
+      domSummaryStableCount: 5,
+      domApiRetries: 10,
+    }, now),
+    'never finalizes when one side is missing'
+  );
+  assert(
+    shouldFinalizeWithDomFallback({
+      pendingDomSummary: fullDom,
+      domAnalysisInProgress: false,
+      domSummaryCapturedAt: now - TIMING.DOM_API_GRACE_MS,
+      domSummaryStableSince: now - TIMING.COMPLETION_GRACE_MS,
+      domSummaryStableCount: TIMING.MIN_STABLE_CONFIRMATIONS,
+      domApiRetries: TIMING.MAX_DOM_API_RETRIES,
+    }, now),
+    'finalizes fallback only after grace, retries, complete both sides, no progress flag, and stability'
+  );
+
+  // Near-complete / PGN stability check.
+  assert(!shouldAcceptStableCandidate({ signature: 'a', confirmations: 1, firstSeenAt: now - 30_000 }, now), 'needs >=2 confirmations');
+  assert(!shouldAcceptStableCandidate({ signature: 'a', confirmations: 3, firstSeenAt: now - 5_000 }, now), 'needs >=20s grace window');
+  assert(shouldAcceptStableCandidate({ signature: 'a', confirmations: 2, firstSeenAt: now - TIMING.COMPLETION_GRACE_MS }, now), 'accepts stable candidate after grace + confirmations');
 
   assertEqual(isJobTimedOut({ status: 'waiting_redirect', submittedAt: now - 1000 }, now), null, 'redirect not timed out');
   assert(isJobTimedOut({ status: 'waiting_redirect', submittedAt: now - TIMING.REDIRECT_TIMEOUT_MS - 1 }, now)?.timedOut, 'redirect timed out');
@@ -404,6 +464,110 @@ run('getPollDelayMs, shouldFinalizeWithDomFallback, isJobTimedOut, shouldNotifyU
   assert(!shouldNotifyUser({ notifiedStatus: 'challenge' }, 'challenge'), 'dedupes same challenge notification');
   assert(shouldNotifyUser({ notifiedStatus: 'needs_login' }, 'challenge'), 'notifies on status change');
   assert(!shouldNotifyUser({ notifiedStatus: null }, 'analyzing'), 'never notifies on normal analyzing state');
+});
+
+run('evaluateLichessAnalysisCompletion rejects partial, gapped, and single-side JSON responses', () => {
+  const fullMoves = 'e4 e5 Nf3 Nc6 Bc4 Nf6 d3 Bc5 c3 d6'; // 10 plies
+  const fullStats = { inaccuracy: 0, mistake: 0, blunder: 0, acpl: 15, accuracy: 95.2 };
+  const fullAnalysis = Array.from({ length: 10 }, (_, idx) => ({ eval: idx * 5 }));
+
+  // Partial Fishnet chunk: only 4 of 10 moves evaluated, even with stats present!
+  const partialJson = {
+    moves: fullMoves,
+    players: { white: { analysis: fullStats }, black: { analysis: fullStats } },
+    analysis: fullAnalysis.slice(0, 4),
+  };
+  const partialEval = evaluateLichessAnalysisCompletion(partialJson);
+  assert(!partialEval.complete && !partialEval.nearComplete, 'rejects partial 4/10 evals');
+  assert(partialEval.hasAnyAnalysis, 'reports hasAnyAnalysis for progress UI');
+  assertEqual(partialEval.evaluatedCount, 4, 'counts evaluated plies');
+
+  // Interior gap (null or empty object inside analysis array).
+  const gapped = [...fullAnalysis];
+  gapped[3] = {};
+  gapped[4] = null;
+  const gappedEval = evaluateLichessAnalysisCompletion({
+    moves: fullMoves,
+    players: { white: { analysis: fullStats }, black: { analysis: fullStats } },
+    analysis: gapped,
+  });
+  assert(!gappedEval.complete && !gappedEval.nearComplete, 'rejects analysis with interior gaps');
+  assertEqual(gappedEval.missingInteriorCount, 2, 'counts interior gaps accurately');
+
+  // Only White stats present.
+  const oneSideEval = evaluateLichessAnalysisCompletion({
+    moves: fullMoves,
+    players: { white: { analysis: fullStats }, black: {} },
+    analysis: fullAnalysis,
+  });
+  assert(!oneSideEval.complete && !oneSideEval.nearComplete, 'rejects single-side summary stats');
+
+  // Strict complete (9 of 10 plies for terminal move omission, zero interior gaps, both accuracy+stats).
+  const nineEval = evaluateLichessAnalysisCompletion({
+    moves: fullMoves,
+    players: { white: { analysis: fullStats }, black: { analysis: fullStats } },
+    analysis: fullAnalysis.slice(0, 9),
+  });
+  assert(nineEval.complete, 'accepts complete 9/10 coverage with both player accuracy and zero interior gaps');
+
+  // Full 10 of 10 plies without accuracy -> nearComplete (requires stability grace).
+  const noAccStats = { inaccuracy: 0, mistake: 0, blunder: 0, acpl: 15 };
+  const noAccEval = evaluateLichessAnalysisCompletion({
+    moves: fullMoves,
+    players: { white: { analysis: noAccStats }, black: { analysis: noAccStats } },
+    analysis: fullAnalysis,
+  });
+  assert(!noAccEval.complete && noAccEval.nearComplete, 'missing accuracy is nearComplete, not immediately complete');
+});
+
+run('evaluateAnnotatedPgnCompletion rejects partial [%eval] PGNs', () => {
+  const partialPgn = `
+[White "A"]
+[Black "B"]
+[Result "1-0"]
+
+1. e4 { [%eval 0.20] } 1... e5 { [%eval 0.25] } 2. Nf3 Nc6 3. Bc4 Nf6 1-0
+`;
+  const parsedPartial = parseLichessAnnotatedPgn(partialPgn);
+  assert(parsedPartial !== null, 'parser reads available evals');
+  const compPartial = evaluateAnnotatedPgnCompletion(parsedPartial);
+  assert(!compPartial.complete, 'rejects PGN with only 2/6 evals');
+
+  const fullPgn = `
+[White "A"]
+[Black "B"]
+[Result "1-0"]
+
+1. e4 { [%eval 0.20] } 1... e5 { [%eval 0.25] } 2. Nf3 { [%eval 0.15] } 2... Nc6 { [%eval 0.10] } 3. Bc4 { [%eval 0.30] } 3... Nf6 1-0
+`;
+  const parsedFull = parseLichessAnnotatedPgn(fullPgn);
+  const compFull = evaluateAnnotatedPgnCompletion(parsedFull);
+  assert(compFull.complete, 'accepts PGN covering N-1 plies with no interior gaps');
+});
+
+run('getOwnedTabIdsForJob returns all owned tabs for a job and excludes foreign tabs', () => {
+  const ownedTabs = {
+    '10': { jobId: 'j1', userVisited: false },
+    '11': { jobId: 'j1', userVisited: false },
+    '20': { jobId: 'j2', userVisited: false },
+  };
+  const job = { jobId: 'j1', tabId: 11, ownedTabIds: [10, 11, 999] };
+  assertEqual(getOwnedTabIdsForJob(ownedTabs, job), [10, 11], 'returns only verified owned tabs for j1');
+});
+
+run('canSafelyCloseTab allows closing non-primary owned tab (multi-tab cleanup)', () => {
+  const job = { jobId: 'j1', tabId: 11, ownedTabIds: [10, 11], status: 'completed' };
+  assert(
+    canSafelyCloseTab({
+      tabId: 10,
+      job,
+      ownedEntry: { jobId: 'j1', userVisited: false },
+      tabInfo: { id: 10, active: false },
+      settings: { autoCloseTab: true },
+      reason: 'completed',
+    }),
+    'allows closing initial /paste tab even when job.tabId moved to spawned game tab 11'
+  );
 });
 
 print(`\nTotal assertions passed: ${passed}, failed: ${failed}`);

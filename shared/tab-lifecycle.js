@@ -24,14 +24,16 @@ export const USER_ACTION_STATUSES = new Set([
 export const TIMING = {
   PASTE_LOAD_TIMEOUT_MS: 30_000,
   REDIRECT_TIMEOUT_MS: 45_000,
-  ANALYSIS_TIMEOUT_MS: 180_000, // 3 minutes for slow Stockfish queues
-  DOM_API_GRACE_MS: 12_000,     // Allow API export a brief window to catch up after DOM summary appears
-  MAX_DOM_API_RETRIES: 3,
-  ALARM_MIN_MINUTES: 0.5,       // Chrome 120+ supports 30s alarms; older Chrome clamps to 1m
-  INITIAL_POLL_DELAY_MS: 3_500,
-  RATE_LIMIT_DELAY_MS: 15_000,
+  ANALYSIS_TIMEOUT_MS: 240_000,     // 4 minutes for long games / busy Fishnet queues
+  COMPLETION_GRACE_MS: 20_000,      // Minimum stability window for near-complete / PGN fallback
+  DOM_API_GRACE_MS: 45_000,         // Keep polling API well after .advice-summary appears
+  MAX_DOM_API_RETRIES: 6,
+  MIN_STABLE_CONFIRMATIONS: 2,      // Consecutive identical snapshots before fallback acceptance
+  ALARM_MIN_MINUTES: 0.5,           // Chrome 120+ supports 30s alarms; older Chrome clamps to 1m
+  INITIAL_POLL_DELAY_MS: 4_000,
+  RATE_LIMIT_DELAY_MS: 20_000,
   FAST_WATCH_DELAY_MS: 1_800,
-  MAX_POLL_DELAY_MS: 12_000,
+  MAX_POLL_DELAY_MS: 14_000,
   STALE_OWNED_TAB_MS: 15 * 60_000,
 };
 
@@ -133,8 +135,41 @@ export function classifyLichessTabUrl(urlStr) {
 }
 
 /**
+ * Collect every unique tab ID strictly owned by `jobId` (handles /paste + spawned/replaced tabs).
+ */
+export function getOwnedTabIdsForJob(ownedTabs = {}, job = null) {
+  if (!job?.jobId) return [];
+  const ids = new Set();
+
+  for (const [tabIdStr, entry] of Object.entries(ownedTabs || {})) {
+    if (entry?.jobId === job.jobId) {
+      const id = Number(tabIdStr);
+      if (Number.isInteger(id) && id >= 0) ids.add(id);
+    }
+  }
+
+  // Include recorded job tab IDs ONLY if ownership map confirms they belong to this job.
+  const candidates = [
+    ...(Array.isArray(job.ownedTabIds) ? job.ownedTabIds : []),
+    job.tabId,
+  ];
+  for (const rawId of candidates) {
+    if (rawId == null) continue;
+    const id = Number(rawId);
+    if (!Number.isInteger(id) || id < 0) continue;
+    const entry = ownedTabs?.[String(id)];
+    if (entry?.jobId === job.jobId) {
+      ids.add(id);
+    }
+  }
+
+  return Array.from(ids);
+}
+
+/**
  * Strictly decide whether it is safe to close a Lichess tab.
- * Never closes pre-existing tabs, tabs the user visited, active tabs, or tabs awaiting action.
+ * Supports multi-tab ownership per job while NEVER closing pre-existing, visited,
+ * active, or user-action tabs.
  */
 export function canSafelyCloseTab({
   tabId,
@@ -146,7 +181,6 @@ export function canSafelyCloseTab({
 }) {
   if (tabId == null || !job || !ownedEntry) return false;
   if (ownedEntry.jobId !== job.jobId) return false;
-  if (job.tabId !== tabId) return false;
 
   // Never close a tab the user actively visited or switched to.
   if (ownedEntry.userVisited === true) return false;
@@ -177,27 +211,69 @@ export function canSafelyCloseTab({
 }
 
 /**
- * Gentle, resource-conscious backoff delay for polling Lichess server-side analysis.
+ * Progressive, resource-conscious backoff delay for polling Lichess server-side analysis.
  */
-export function getPollDelayMs(attempt, { rateLimited = false, hasDomSummary = false } = {}) {
+export function getPollDelayMs(
+  attempt,
+  { rateLimited = false, hasDomSummary = false, nearComplete = false } = {}
+) {
   if (rateLimited) return TIMING.RATE_LIMIT_DELAY_MS;
-  if (hasDomSummary) return 3_500;
+  if (nearComplete) return 5_000;
+  if (hasDomSummary) return 5_000;
   const n = Math.max(1, attempt || 1);
   if (n <= 2) return TIMING.INITIAL_POLL_DELAY_MS;
-  if (n <= 5) return 5_000;
+  if (n <= 5) return 5_500;
   if (n <= 10) return 7_500;
   if (n <= 16) return 10_000;
   return TIMING.MAX_POLL_DELAY_MS;
 }
 
 /**
- * Determine whether we should finalize with Lichess DOM summary after waiting briefly for API evals.
+ * Check whether a DOM summary includes complete stats for both White and Black.
+ */
+export function isDomSummaryComplete(domSummary) {
+  if (!domSummary || typeof domSummary !== 'object') return false;
+  const okSide = (side) =>
+    Boolean(
+      side &&
+      typeof side.acpl === 'number' && Number.isFinite(side.acpl) &&
+      typeof side.accuracy === 'number' && Number.isFinite(side.accuracy)
+    );
+  return okSide(domSummary.white) && okSide(domSummary.black);
+}
+
+/**
+ * Determine whether a stable near-complete API or PGN candidate may be finalized as a fallback.
+ * Never triggers on a delay alone — requires full-enough data + unchanged consecutive snapshots.
+ */
+export function shouldAcceptStableCandidate(candidate, now = Date.now(), graceMs = TIMING.COMPLETION_GRACE_MS) {
+  if (!candidate || !candidate.signature) return false;
+  const confirmations = candidate.confirmations || 0;
+  const firstSeenAt = candidate.firstSeenAt || now;
+  return confirmations >= TIMING.MIN_STABLE_CONFIRMATIONS && now - firstSeenAt >= graceMs;
+}
+
+/**
+ * Determine whether we should finalize with Lichess's DOM summary as a last-resort fallback.
+ * Never accepts DOM summary while Lichess reports analysis in progress, when only one side
+ * is populated, or before the extended API grace period + stability window elapses.
  */
 export function shouldFinalizeWithDomFallback(job, now = Date.now()) {
   if (!job || !job.pendingDomSummary) return false;
+  if (job.domAnalysisInProgress === true) return false;
+  if (!isDomSummaryComplete(job.pendingDomSummary)) return false;
+
   const capturedAt = job.domSummaryCapturedAt || now;
+  const stableSince = job.domSummaryStableSince || capturedAt;
   const retries = job.domApiRetries || 0;
-  return retries >= TIMING.MAX_DOM_API_RETRIES || now - capturedAt >= TIMING.DOM_API_GRACE_MS;
+  const stablePolls = job.domSummaryStableCount || 0;
+
+  return (
+    retries >= TIMING.MAX_DOM_API_RETRIES &&
+    now - capturedAt >= TIMING.DOM_API_GRACE_MS &&
+    stablePolls >= TIMING.MIN_STABLE_CONFIRMATIONS &&
+    now - stableSince >= TIMING.COMPLETION_GRACE_MS
+  );
 }
 
 /**

@@ -179,31 +179,259 @@ function extractBestSan(analysisItem) {
   return null;
 }
 
+function hasNumericEval(item) {
+  if (!item || typeof item !== 'object') return false;
+  const hasCp = typeof item.eval === 'number' && Number.isFinite(item.eval);
+  const hasMate = typeof item.mate === 'number' && Number.isFinite(item.mate);
+  return hasCp || hasMate;
+}
+
+function hasCompleteSideStats(sideAnalysis, { requireAccuracy = true } = {}) {
+  if (!sideAnalysis || typeof sideAnalysis !== 'object') return false;
+  const hasAcpl = typeof sideAnalysis.acpl === 'number' && Number.isFinite(sideAnalysis.acpl);
+  const hasCounts =
+    typeof sideAnalysis.inaccuracy === 'number' && Number.isFinite(sideAnalysis.inaccuracy) &&
+    typeof sideAnalysis.mistake === 'number' && Number.isFinite(sideAnalysis.mistake) &&
+    typeof sideAnalysis.blunder === 'number' && Number.isFinite(sideAnalysis.blunder);
+  const hasAccuracy = typeof sideAnalysis.accuracy === 'number' && Number.isFinite(sideAnalysis.accuracy);
+  return hasAcpl && hasCounts && (!requireAccuracy || hasAccuracy);
+}
+
 /**
- * Determine whether a Lichess JSON export contains completed server computer analysis.
+ * Strictly evaluate whether a Lichess JSON game export contains a complete server analysis.
+ * Rejects partial Fishnet chunks, null/empty slots, and single-side summaries.
  */
-export function isLichessAnalysisComplete(json) {
-  if (!json || typeof json !== 'object') return false;
-  const hasAnalysisArray = Array.isArray(json.analysis) && json.analysis.length > 0;
-  const whiteStats = json.players?.white?.analysis;
-  const blackStats = json.players?.black?.analysis;
-  const hasPlayerStats = Boolean(
-    (whiteStats && typeof whiteStats.acpl === 'number') ||
-    (blackStats && typeof blackStats.acpl === 'number')
-  );
+export function evaluateLichessAnalysisCompletion(json, fallbackPgn = '') {
+  const empty = (reason) => ({
+    complete: false,
+    nearComplete: false,
+    hasAnyAnalysis: false,
+    reason,
+    movesCount: 0,
+    analysisLength: 0,
+    evaluatedCount: 0,
+    missingInteriorCount: 0,
+    lastEvaluatedIndex: -1,
+    hasBothSideStats: false,
+    hasBothAccuracy: false,
+    coverageRatio: 0,
+    signature: '',
+  });
 
-  if (hasPlayerStats && hasAnalysisArray) return true;
+  if (!json || typeof json !== 'object') return empty('invalid_json');
 
-  // Sometimes a very short game or mate-line has analysis entries matching move count.
-  if (hasAnalysisArray) {
-    const movesCount = typeof json.moves === 'string' && json.moves.trim()
+  const movesFromJson =
+    typeof json.moves === 'string' && json.moves.trim()
       ? json.moves.trim().split(/\s+/).length
       : 0;
-    if (movesCount > 0 && json.analysis.length >= Math.max(2, movesCount - 2)) {
-      return true;
+  const movesFromPgn = fallbackPgn ? parsePgnMovetext(fallbackPgn).moves.length : 0;
+  const movesCount = Math.max(movesFromJson, movesFromPgn);
+
+  const rawAnalysis = Array.isArray(json.analysis) ? json.analysis : [];
+  const analysisLength = rawAnalysis.length;
+
+  let evaluatedCount = 0;
+  let lastEvaluatedIndex = -1;
+  for (let i = 0; i < analysisLength; i += 1) {
+    if (hasNumericEval(rawAnalysis[i])) {
+      evaluatedCount += 1;
+      lastEvaluatedIndex = i;
     }
   }
-  return false;
+
+  const whiteStats = json.players?.white?.analysis || null;
+  const blackStats = json.players?.black?.analysis || null;
+  const hasBothSideStats =
+    hasCompleteSideStats(whiteStats, { requireAccuracy: false }) &&
+    hasCompleteSideStats(blackStats, { requireAccuracy: false });
+  const hasBothAccuracy =
+    hasCompleteSideStats(whiteStats, { requireAccuracy: true }) &&
+    hasCompleteSideStats(blackStats, { requireAccuracy: true });
+
+  const hasAnyAnalysis =
+    evaluatedCount > 0 ||
+    Boolean(whiteStats && typeof whiteStats.acpl === 'number') ||
+    Boolean(blackStats && typeof blackStats.acpl === 'number');
+
+  if (movesCount < 2) {
+    return {
+      ...empty('insufficient_moves'),
+      hasAnyAnalysis,
+      analysisLength,
+      evaluatedCount,
+      lastEvaluatedIndex,
+      hasBothSideStats,
+      hasBothAccuracy,
+    };
+  }
+
+  // Lichess may omit the very last ply on terminal positions (checkmate/stalemate/final move),
+  // so a full analysis has at least (movesCount - 1) real evaluated plies.
+  const minRequiredPlies = movesCount - 1;
+  let missingInteriorCount = 0;
+  for (let i = 0; i < minRequiredPlies; i += 1) {
+    if (!hasNumericEval(rawAnalysis[i])) {
+      missingInteriorCount += 1;
+    }
+  }
+
+  const coverageRatio = Math.min(1, evaluatedCount / Math.max(1, movesCount));
+  const tailCovered = lastEvaluatedIndex >= Math.max(0, movesCount - 2);
+  const lastEval = lastEvaluatedIndex >= 0 ? rawAnalysis[lastEvaluatedIndex] : null;
+  const endsAtTerminalMate = Boolean(
+    lastEval && typeof lastEval.mate === 'number' && Math.abs(lastEval.mate) <= 1
+  );
+
+  // Build a deterministic signature so stability checks detect when Fishnet stops updating.
+  const signature = [
+    movesCount,
+    evaluatedCount,
+    lastEvaluatedIndex,
+    whiteStats?.acpl ?? 'na',
+    blackStats?.acpl ?? 'na',
+    whiteStats?.accuracy ?? 'na',
+    blackStats?.accuracy ?? 'na',
+    whiteStats?.inaccuracy ?? 'na',
+    whiteStats?.mistake ?? 'na',
+    whiteStats?.blunder ?? 'na',
+    blackStats?.inaccuracy ?? 'na',
+    blackStats?.mistake ?? 'na',
+    blackStats?.blunder ?? 'na',
+    lastEval?.eval ?? 'na',
+    lastEval?.mate ?? 'na',
+  ].join('|');
+
+  if (!hasAnyAnalysis) {
+    return {
+      complete: false,
+      nearComplete: false,
+      hasAnyAnalysis: false,
+      reason: 'no_analysis',
+      movesCount,
+      analysisLength,
+      evaluatedCount,
+      missingInteriorCount,
+      lastEvaluatedIndex,
+      hasBothSideStats,
+      hasBothAccuracy,
+      coverageRatio,
+      signature,
+    };
+  }
+
+  // Strict completion: both players have complete stats + accuracy, every ply up to N-1 is evaluated
+  // with zero interior gaps, and the end of the game is covered.
+  const allPliesCovered =
+    evaluatedCount >= minRequiredPlies &&
+    missingInteriorCount === 0 &&
+    tailCovered;
+
+  if (allPliesCovered && hasBothAccuracy) {
+    return {
+      complete: true,
+      nearComplete: false,
+      hasAnyAnalysis: true,
+      reason: 'complete',
+      movesCount,
+      analysisLength,
+      evaluatedCount,
+      missingInteriorCount: 0,
+      lastEvaluatedIndex,
+      hasBothSideStats: true,
+      hasBothAccuracy: true,
+      coverageRatio,
+      signature,
+    };
+  }
+
+  // Near-complete: either all plies are evaluated with both stats (accuracy omitted on ultra-short game),
+  // OR at most 1-2 trailing plies are missing with >=95% coverage (e.g. forced mate/final move).
+  // Caller MUST wait for stability across polls + grace period before finalizing nearComplete.
+  const allowedTrailingShortfall =
+    endsAtTerminalMate
+      ? evaluatedCount >= Math.max(2, movesCount - 2)
+      : evaluatedCount >= Math.max(2, movesCount - 2) && coverageRatio >= 0.95;
+
+  const nearComplete =
+    hasBothSideStats &&
+    ((allPliesCovered && !hasBothAccuracy) ||
+      (allowedTrailingShortfall && missingInteriorCount <= 1 && lastEvaluatedIndex >= Math.max(0, movesCount - 3)));
+
+  let reason = 'incomplete_evals';
+  if (!hasBothSideStats) reason = 'missing_player_stats';
+  else if (missingInteriorCount > 0) reason = 'missing_interior_evals';
+  else if (!allPliesCovered) reason = 'partial_eval_coverage';
+  else if (!hasBothAccuracy) reason = 'missing_accuracy';
+
+  return {
+    complete: false,
+    nearComplete,
+    hasAnyAnalysis: true,
+    reason,
+    movesCount,
+    analysisLength,
+    evaluatedCount,
+    missingInteriorCount,
+    lastEvaluatedIndex,
+    hasBothSideStats,
+    hasBothAccuracy,
+    coverageRatio,
+    signature,
+  };
+}
+
+/**
+ * Determine whether a Lichess JSON export contains strictly complete server computer analysis.
+ */
+export function isLichessAnalysisComplete(json, fallbackPgn = '') {
+  return evaluateLichessAnalysisCompletion(json, fallbackPgn).complete;
+}
+
+/**
+ * Evaluate whether an annotated Lichess PGN export (`[%eval]`) covers the entire game.
+ */
+export function evaluateAnnotatedPgnCompletion(parsedPgn, expectedPlies = 0) {
+  if (!parsedPgn || typeof parsedPgn !== 'object' || !Array.isArray(parsedPgn.evalSeries)) {
+    return { complete: false, reason: 'invalid_pgn_analysis', analyzedPlies: 0, totalPlies: 0, missingInteriorCount: 0 };
+  }
+  const series = parsedPgn.evalSeries;
+  const totalPlies = Math.max(series.length, expectedPlies || 0);
+  if (totalPlies < 2) {
+    return { complete: false, reason: 'insufficient_moves', analyzedPlies: parsedPgn.analyzedPlies || 0, totalPlies, missingInteriorCount: 0 };
+  }
+
+  const minRequiredPlies = totalPlies - 1;
+  let analyzedPlies = 0;
+  let missingInteriorCount = 0;
+  let lastEvaluatedIndex = -1;
+
+  for (let i = 0; i < series.length; i += 1) {
+    const entry = series[i];
+    const hasEval =
+      (typeof entry?.evalCp === 'number' && Number.isFinite(entry.evalCp)) ||
+      (typeof entry?.mate === 'number' && Number.isFinite(entry.mate));
+    if (hasEval) {
+      analyzedPlies += 1;
+      lastEvaluatedIndex = i;
+    } else if (i < minRequiredPlies) {
+      missingInteriorCount += 1;
+    }
+  }
+  if (series.length < minRequiredPlies) {
+    missingInteriorCount += minRequiredPlies - series.length;
+  }
+
+  const tailCovered = lastEvaluatedIndex >= Math.max(0, totalPlies - 2);
+  const complete = analyzedPlies >= minRequiredPlies && missingInteriorCount === 0 && tailCovered;
+  return {
+    complete,
+    reason: complete ? 'complete' : missingInteriorCount > 0 ? 'partial_eval_coverage' : 'incomplete_evals',
+    analyzedPlies,
+    totalPlies,
+    missingInteriorCount,
+    lastEvaluatedIndex,
+    signature: `${totalPlies}|${analyzedPlies}|${lastEvaluatedIndex}|${parsedPgn.players?.white?.acpl ?? 'na'}|${parsedPgn.players?.black?.acpl ?? 'na'}`,
+  };
 }
 
 /**

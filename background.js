@@ -9,7 +9,8 @@ import {
 } from './shared/pgn-utils.js';
 import {
   formatSummaryText,
-  isLichessAnalysisComplete,
+  evaluateAnnotatedPgnCompletion,
+  evaluateLichessAnalysisCompletion,
   parseLichessAnnotatedPgn,
   parseLichessGameJson,
 } from './shared/analysis-parser.js';
@@ -20,8 +21,11 @@ import {
   canSafelyCloseTab,
   canTransitionJobStatus,
   classifyLichessTabUrl,
+  getOwnedTabIdsForJob,
   getPollDelayMs,
+  isDomSummaryComplete,
   isJobTimedOut,
+  shouldAcceptStableCandidate,
   shouldFinalizeWithDomFallback,
   shouldNotifyUser,
 } from './shared/tab-lifecycle.js';
@@ -32,6 +36,7 @@ const DEFAULT_SETTINGS = {
   autoCloseTab: true,
   showOverlay: true,
   chessComUsername: '',
+  settingsVersion: 2,
 };
 
 const STORAGE_KEYS = {
@@ -137,6 +142,7 @@ function updateBadgeForJob(job) {
 
 function sanitizeJobForClient(job) {
   if (!job) return null;
+  const isFinal = job.status === 'completed';
   return {
     jobId: job.jobId,
     dedupeKey: job.dedupeKey,
@@ -150,11 +156,14 @@ function sanitizeJobForClient(job) {
     createdAt: job.createdAt,
     updatedAt: job.updatedAt,
     tabId: job.tabId,
+    ownedTabIds: Array.isArray(job.ownedTabIds) ? job.ownedTabIds : [],
     tabOwnedByExtension: Boolean(job.tabOwnedByExtension),
     lichessGameId: job.lichessGameId,
     lichessUrl: job.lichessUrl,
     error: job.error,
-    result: job.result,
+    // Strictly prevent partial or unfinalized results from reaching the overlay or popup.
+    result: isFinal ? job.result : null,
+    partialProgress: job.partialProgress || null,
     allowAnonymous: Boolean(job.allowAnonymous),
     fromCache: Boolean(job.fromCache),
   };
@@ -243,108 +252,192 @@ async function updateJob(jobId, patch, { enforceTransition = true } = {}) {
   return updated;
 }
 
+function uniqueTabIds(list) {
+  const seen = new Set();
+  for (const raw of list || []) {
+    if (raw == null) continue;
+    const n = Number(raw);
+    if (Number.isInteger(n) && n >= 0) seen.add(n);
+  }
+  return Array.from(seen);
+}
+
 /**
- * Safely release (and optionally close) a tab strictly owned by the extension.
- * Never closes pre-existing user tabs, active tabs, or tabs the user switched to.
+ * Remove a dead/missing tab ID from ownership tracking without touching live sibling tabs.
  */
-async function releaseOwnedTab(jobId, reason) {
-  const snapshot = await withStoreLock(async () => {
+async function pruneMissingOwnedTab(jobId, missingTabId) {
+  await withStoreLock(async () => {
     const store = await getStore();
-    const job = store.jobsById[jobId];
-    const tabId = job?.tabId;
-    if (!job || tabId == null) return null;
-    const ownedEntry = store.ownedTabs[String(tabId)] || null;
-    return { job, tabId, ownedEntry, settings: store.settings };
-  });
-
-  if (!snapshot) return false;
-  const { tabId, ownedEntry, settings } = snapshot;
-
-  // Never touch tabs we do not strictly own.
-  if (!ownedEntry || ownedEntry.jobId !== jobId) {
-    return false;
-  }
-
-  let tabInfo = null;
-  try {
-    tabInfo = await chrome.tabs.get(tabId);
-  } catch {
-    // Tab is already gone — clean up persisted tracking entries only.
-    await withStoreLock(async () => {
-      const store = await getStore();
-      const nextOwned = { ...store.ownedTabs };
-      const nextMap = { ...store.tabToJobId };
-      if (nextOwned[String(tabId)]?.jobId === jobId) delete nextOwned[String(tabId)];
-      if (nextMap[String(tabId)] === jobId) delete nextMap[String(tabId)];
-      const existing = store.jobsById[jobId];
-      const patch = { ownedTabs: nextOwned, tabToJobId: nextMap };
-      if (existing && existing.tabId === tabId) {
-        patch.jobsById = {
-          ...store.jobsById,
-          [jobId]: { ...existing, tabId: null, updatedAt: Date.now() },
-        };
-      }
-      await setStore(patch);
-    });
-    return false;
-  }
-
-  // Stop content script observers/timers on our owned tab now that the job finished/stopped.
-  chrome.tabs.sendMessage(tabId, { type: 'STOP_MONITORING', jobId }).catch(() => {});
-
-  const shouldClose = await withStoreLock(async () => {
-    const store = await getStore();
-    const latestJob = store.jobsById[jobId];
-    const latestOwned = store.ownedTabs[String(tabId)] || null;
-    if (!latestJob || !latestOwned || latestOwned.jobId !== jobId) return false;
-
-    const allowed = canSafelyCloseTab({
-      tabId,
-      job: latestJob,
-      ownedEntry: latestOwned,
-      tabInfo,
-      settings: store.settings || settings,
-      reason,
-    });
-
+    const key = String(missingTabId);
     const nextOwned = { ...store.ownedTabs };
     const nextMap = { ...store.tabToJobId };
-    delete nextOwned[String(tabId)];
-    if (nextMap[String(tabId)] === jobId) delete nextMap[String(tabId)];
+    if (nextOwned[key]?.jobId === jobId) delete nextOwned[key];
+    if (nextMap[key] === jobId) delete nextMap[key];
 
-    const nextJobs = {
-      ...store.jobsById,
-      [jobId]: {
-        ...latestJob,
-        ...(allowed ? { tabId: null, tabClosedAt: Date.now() } : { tabReleasedAt: Date.now() }),
-        updatedAt: Date.now(),
-      },
-    };
+    const existing = store.jobsById[jobId];
+    const patch = { ownedTabs: nextOwned, tabToJobId: nextMap };
+    if (existing) {
+      const remainingIds = uniqueTabIds(existing.ownedTabIds).filter((id) => id !== missingTabId);
+      const nextPrimary = existing.tabId === missingTabId
+        ? (remainingIds[remainingIds.length - 1] ?? null)
+        : existing.tabId;
+      patch.jobsById = {
+        ...store.jobsById,
+        [jobId]: {
+          ...existing,
+          ownedTabIds: remainingIds,
+          tabId: nextPrimary,
+          updatedAt: Date.now(),
+        },
+      };
+    }
+    await setStore(patch);
+  });
+}
 
-    await setStore({
-      ownedTabs: nextOwned,
-      tabToJobId: nextMap,
-      jobsById: nextJobs,
-    });
-
-    return allowed;
+/**
+ * Safely release (and close if eligible) EVERY tab strictly owned by `jobId`.
+ * Handles initial /paste tab + any spawned child tabs + chrome.tabs.onReplaced tabs.
+ * Never closes pre-existing user tabs, active tabs, visited tabs, or user-action tabs.
+ */
+async function releaseOwnedTabs(jobId, reason) {
+  const ownedTabIds = await withStoreLock(async () => {
+    const store = await getStore();
+    const job = store.jobsById[jobId];
+    if (!job) return [];
+    return getOwnedTabIdsForJob(store.ownedTabs, job);
   });
 
-  if (shouldClose) {
+  if (ownedTabIds.length === 0) return { closed: [], kept: [] };
+
+  const closed = [];
+  const kept = [];
+
+  for (const tabId of ownedTabIds) {
+    let tabInfo = null;
+    try {
+      tabInfo = await chrome.tabs.get(tabId);
+    } catch {
+      await pruneMissingOwnedTab(jobId, tabId);
+      continue;
+    }
+
+    // Stop content script observers/timers on our owned tab now that the job finished/stopped.
+    chrome.tabs.sendMessage(tabId, { type: 'STOP_MONITORING', jobId }).catch(() => {});
+
+    const decision = await withStoreLock(async () => {
+      const store = await getStore();
+      const latestJob = store.jobsById[jobId];
+      const latestOwned = store.ownedTabs[String(tabId)] || null;
+      if (!latestJob || !latestOwned || latestOwned.jobId !== jobId) {
+        return { action: 'skip' };
+      }
+
+      const allowed = canSafelyCloseTab({
+        tabId,
+        job: latestJob,
+        ownedEntry: latestOwned,
+        tabInfo,
+        settings: store.settings,
+        reason,
+      });
+
+      if (allowed) {
+        return { action: 'close' };
+      }
+
+      // If leaving an owned tab open on a terminal job, release ownership so we never touch it later.
+      if (
+        latestJob.status === 'completed' ||
+        latestJob.status === 'cancelled' ||
+        latestJob.status === 'completed_local'
+      ) {
+        const nextOwned = { ...store.ownedTabs };
+        const nextMap = { ...store.tabToJobId };
+        delete nextOwned[String(tabId)];
+        if (nextMap[String(tabId)] === jobId) delete nextMap[String(tabId)];
+        const remainingIds = uniqueTabIds(latestJob.ownedTabIds).filter((id) => id !== tabId);
+        await setStore({
+          ownedTabs: nextOwned,
+          tabToJobId: nextMap,
+          jobsById: {
+            ...store.jobsById,
+            [jobId]: {
+              ...latestJob,
+              ownedTabIds: remainingIds,
+              tabReleasedAt: Date.now(),
+              updatedAt: Date.now(),
+            },
+          },
+        });
+      }
+
+      return { action: 'keep' };
+    });
+
+    if (decision.action === 'skip') continue;
+
+    if (decision.action === 'keep') {
+      kept.push(tabId);
+      chrome.tabs.update(tabId, { autoDiscardable: true }).catch(() => {});
+      continue;
+    }
+
+    // Attempt tab removal FIRST; only clear ownership tracking once removal succeeds
+    // (or the tab is confirmed gone) so a transient failure retries on next reconcile.
     closingTabIds.add(tabId);
+    let removedOrGone = false;
     try {
       await chrome.tabs.remove(tabId);
+      removedOrGone = true;
     } catch {
-      // Tab may have been closed concurrently.
+      try {
+        await chrome.tabs.get(tabId);
+      } catch {
+        removedOrGone = true;
+      }
     } finally {
       setTimeout(() => closingTabIds.delete(tabId), 2000);
     }
-    return true;
+
+    if (removedOrGone) {
+      closed.push(tabId);
+      await pruneMissingOwnedTab(jobId, tabId);
+    } else {
+      kept.push(tabId);
+    }
   }
 
-  // Restore autoDiscardable if leaving an owned tab open for the user.
-  chrome.tabs.update(tabId, { autoDiscardable: true }).catch(() => {});
-  return false;
+  // Stamp tabClosedAt only after all eligible tabs for the completed job are gone.
+  if (reason === 'completed' && closed.length > 0) {
+    await withStoreLock(async () => {
+      const store = await getStore();
+      const job = store.jobsById[jobId];
+      if (!job) return;
+      const remainingOwned = getOwnedTabIdsForJob(store.ownedTabs, job);
+      if (remainingOwned.length === 0) {
+        await setStore({
+          jobsById: {
+            ...store.jobsById,
+            [jobId]: {
+              ...job,
+              tabId: null,
+              ownedTabIds: [],
+              tabClosedAt: Date.now(),
+              updatedAt: Date.now(),
+            },
+          },
+        });
+      }
+    });
+  }
+
+  return { closed, kept };
+}
+
+async function releaseOwnedTab(jobId, reason) {
+  const { closed } = await releaseOwnedTabs(jobId, reason);
+  return closed.length > 0;
 }
 
 function getMonthPairsToSearch() {
@@ -530,6 +623,9 @@ async function finalizeCompletedJob(jobId, result) {
       status: 'completed',
       statusMessage: 'Computer analysis complete',
       error: null,
+      partialProgress: null,
+      pendingApiCandidate: null,
+      pendingPgnCandidate: null,
       updatedAt: completedAt,
       completedAt,
       nextPollAt: null,
@@ -598,8 +694,8 @@ async function finalizeCompletedJob(jobId, result) {
   updateBadgeForJob(updatedJob);
   await broadcastJobUpdate(updatedJob);
 
-  // Safely close the temporary background Lichess tab if owned, unvisited, and inactive.
-  await releaseOwnedTab(jobId, 'completed');
+  // Safely close EVERY temporary background Lichess tab owned by this job.
+  await releaseOwnedTabs(jobId, 'completed');
   await scheduleNextJobWakeup();
 
   return updatedJob;
@@ -701,10 +797,19 @@ function buildResultFromDomSummary(job, domSummary, explicitGameId = null) {
 
 /**
  * Single lightweight request per tick to avoid rate-limiting Lichess.
- * Rotates gracefully across API JSON, _ids NDJSON, web JSON, and annotated PGN.
+ * Rotates across API JSON, _ids NDJSON, web JSON, and annotated PGN.
+ * Returns completion metadata so the caller NEVER finalizes partial Fishnet output.
  */
 async function fetchLichessAnalysisTick(gameId, pgn, attempt = 1, forceStrategy = null) {
-  if (!gameId) return { result: null, rateLimited: false, status: 0 };
+  if (!gameId) {
+    return {
+      kind: 'empty',
+      result: null,
+      completion: null,
+      rateLimited: false,
+      status: 0,
+    };
+  }
 
   const strategy = forceStrategy || (
     attempt % 4 === 0
@@ -716,26 +821,40 @@ async function fetchLichessAnalysisTick(gameId, pgn, attempt = 1, forceStrategy 
           : 'api'
   );
 
+  const evaluateJsonPayload = (data) => {
+    const completion = evaluateLichessAnalysisCompletion(data, pgn);
+    if (completion.complete) {
+      const parsed = parseLichessGameJson(data, pgn);
+      if (parsed && parsed.hasAnalysis) {
+        return { kind: 'complete', result: parsed, completion, rateLimited: false, status: 200 };
+      }
+    }
+    if (completion.nearComplete) {
+      const parsed = parseLichessGameJson(data, pgn);
+      if (parsed && parsed.hasAnalysis) {
+        return { kind: 'near_complete', result: parsed, completion, rateLimited: false, status: 200 };
+      }
+    }
+    if (completion.hasAnyAnalysis) {
+      return { kind: 'partial', result: null, completion, rateLimited: false, status: 200 };
+    }
+    return { kind: 'empty', result: null, completion, rateLimited: false, status: 200 };
+  };
+
   if (strategy === 'api') {
     const url = `https://lichess.org/api/game/export/${encodeURIComponent(gameId)}?evals=true&accuracy=true&opening=true&clocks=true`;
     const res = await fetchJsonWithTimeout(url, { Accept: 'application/json' });
-    if (res.status === 429) return { result: null, rateLimited: true, status: 429 };
-    if (res.ok && res.data && isLichessAnalysisComplete(res.data)) {
-      const parsed = parseLichessGameJson(res.data, pgn);
-      if (parsed && parsed.hasAnalysis) return { result: parsed, rateLimited: false, status: res.status };
-    }
-    return { result: null, rateLimited: false, status: res.status };
+    if (res.status === 429) return { kind: 'rate_limited', result: null, completion: null, rateLimited: true, status: 429 };
+    if (res.ok && res.data) return evaluateJsonPayload(res.data);
+    return { kind: 'empty', result: null, completion: null, rateLimited: false, status: res.status };
   }
 
   if (strategy === 'web') {
     const url = `https://lichess.org/game/export/${encodeURIComponent(gameId)}?evals=true&accuracy=true&opening=true&clocks=true&pgnInJson=true`;
     const res = await fetchJsonWithTimeout(url, { Accept: 'application/json' });
-    if (res.status === 429) return { result: null, rateLimited: true, status: 429 };
-    if (res.ok && res.data && isLichessAnalysisComplete(res.data)) {
-      const parsed = parseLichessGameJson(res.data, pgn);
-      if (parsed && parsed.hasAnalysis) return { result: parsed, rateLimited: false, status: res.status };
-    }
-    return { result: null, rateLimited: false, status: res.status };
+    if (res.status === 429) return { kind: 'rate_limited', result: null, completion: null, rateLimited: true, status: 429 };
+    if (res.ok && res.data) return evaluateJsonPayload(res.data);
+    return { kind: 'empty', result: null, completion: null, rateLimited: false, status: res.status };
   }
 
   if (strategy === 'ids') {
@@ -748,35 +867,38 @@ async function fetchLichessAnalysisTick(gameId, pgn, attempt = 1, forceStrategy 
       },
       body: gameId,
     });
-    if (res.status === 429) return { result: null, rateLimited: true, status: 429 };
+    if (res.status === 429) return { kind: 'rate_limited', result: null, completion: null, rateLimited: true, status: 429 };
     if (res.ok && res.text.trim()) {
       try {
         const firstLine = res.text.trim().split('\n')[0];
         const obj = JSON.parse(firstLine);
-        if (isLichessAnalysisComplete(obj)) {
-          const parsed = parseLichessGameJson(obj, pgn);
-          if (parsed && parsed.hasAnalysis) return { result: parsed, rateLimited: false, status: res.status };
-        }
+        return evaluateJsonPayload(obj);
       } catch {
         // Ignore NDJSON parse issues.
       }
     }
-    return { result: null, rateLimited: false, status: res.status };
+    return { kind: 'empty', result: null, completion: null, rateLimited: false, status: res.status };
   }
 
   const pgnUrl = `https://lichess.org/game/export/${encodeURIComponent(gameId)}?evals=true&clocks=true&opening=true`;
   const res = await fetchTextWithTimeout(pgnUrl, {
     headers: { Accept: 'application/x-chess-pgn, text/plain' },
   });
-  if (res.status === 429) return { result: null, rateLimited: true, status: 429 };
+  if (res.status === 429) return { kind: 'rate_limited', result: null, completion: null, rateLimited: true, status: 429 };
   if (res.ok && res.text.includes('[%eval')) {
     const parsedPgn = parseLichessAnnotatedPgn(res.text, {
       lichessGameId: gameId,
       lichessUrl: `https://lichess.org/${gameId}`,
     });
-    if (parsedPgn && parsedPgn.hasAnalysis) return { result: parsedPgn, rateLimited: false, status: res.status };
+    if (parsedPgn && parsedPgn.hasAnalysis) {
+      const completion = evaluateAnnotatedPgnCompletion(parsedPgn);
+      if (completion.complete) {
+        return { kind: 'pgn_complete', result: parsedPgn, completion, rateLimited: false, status: res.status };
+      }
+      return { kind: 'partial', result: null, completion, rateLimited: false, status: res.status };
+    }
   }
-  return { result: null, rateLimited: false, status: res.status };
+  return { kind: 'empty', result: null, completion: null, rateLimited: false, status: res.status };
 }
 
 async function handleNeedsUserAction(jobId, status, message, title) {
@@ -814,7 +936,13 @@ async function failJob(jobId, message, { closeOwnedPreRedirect = true } = {}) {
   return updated;
 }
 
-async function handleDomSummary(jobId, domSummary, explicitGameId = null, tabUrl = null) {
+async function handleDomSummary(
+  jobId,
+  domSummary,
+  explicitGameId = null,
+  tabUrl = null,
+  { analysisInProgress = false } = {}
+) {
   const store = await getStore();
   const job = store.jobsById[jobId];
   if (!job || !canTransitionJobStatus(job.status, 'analyzing')) return;
@@ -834,20 +962,60 @@ async function handleDomSummary(jobId, domSummary, explicitGameId = null, tabUrl
     job.lichessGameId ||
     null;
 
-  // Persist DOM summary immediately (preserving Opening/Middlegame/Endgame phase accuracy),
-  // then give the API export a short grace window so we keep the eval graph & key moments.
+  const now = Date.now();
+  const signature = JSON.stringify({
+    white: {
+      acpl: domSummary.white?.acpl ?? null,
+      accuracy: domSummary.white?.accuracy ?? null,
+      inaccuracy: domSummary.white?.inaccuracy ?? 0,
+      mistake: domSummary.white?.mistake ?? 0,
+      blunder: domSummary.white?.blunder ?? 0,
+      phaseAccuracy: domSummary.white?.phaseAccuracy ?? null,
+    },
+    black: {
+      acpl: domSummary.black?.acpl ?? null,
+      accuracy: domSummary.black?.accuracy ?? null,
+      inaccuracy: domSummary.black?.inaccuracy ?? 0,
+      mistake: domSummary.black?.mistake ?? 0,
+      blunder: domSummary.black?.blunder ?? 0,
+      phaseAccuracy: domSummary.black?.phaseAccuracy ?? null,
+    },
+  });
+
+  // Track stability: any change resets the stability timer & confirmation counter.
+  const sameAsBefore = job.domSummarySignature === signature && !analysisInProgress;
+  const domSummaryStableSince = analysisInProgress
+    ? now
+    : sameAsBefore
+      ? (job.domSummaryStableSince || now)
+      : now;
+  const domSummaryStableCount = analysisInProgress
+    ? 0
+    : sameAsBefore
+      ? (job.domSummaryStableCount || 1) + 1
+      : 1;
+
   const firstCapture = !job.pendingDomSummary;
-  const nextDomState = {
+  const completeDom = !analysisInProgress && isDomSummaryComplete(domSummary);
+
+  await updateJob(jobId, {
     pendingDomSummary: domSummary,
-    domSummaryCapturedAt: job.domSummaryCapturedAt || Date.now(),
+    domSummarySignature: signature,
+    domSummaryCapturedAt: job.domSummaryCapturedAt || now,
+    domSummaryStableSince,
+    domSummaryStableCount,
+    domAnalysisInProgress: Boolean(analysisInProgress),
     domApiRetries: job.domApiRetries || 0,
     ...(gameId ? { lichessGameId: gameId, lichessUrl: `https://lichess.org/${gameId}` } : {}),
     status: 'analyzing',
-    statusMessage: 'Fetching eval graph & move breakdown from Lichess...',
-    analysisStartedAt: job.analysisStartedAt || Date.now(),
-    nextPollAt: Date.now(),
-  };
-  await updateJob(jobId, nextDomState);
+    statusMessage: analysisInProgress
+      ? 'Lichess Stockfish still analyzing...'
+      : completeDom
+        ? 'Waiting for full Lichess eval graph & move data...'
+        : 'Waiting for Lichess to finish analyzing both sides...',
+    analysisStartedAt: job.analysisStartedAt || now,
+    ...(firstCapture ? { nextPollAt: now } : {}),
+  });
 
   if (firstCapture) {
     await runJobTick(jobId);
@@ -919,8 +1087,8 @@ async function inspectOwnedTabNow(jobId) {
   try {
     tab = await chrome.tabs.get(job.tabId);
   } catch {
-    // Owned tab is gone — clean up mapping only (keep polling if gameId already exists).
-    await releaseOwnedTab(jobId, 'cancelled'); // will return false for non-cancelled, just cleans stale map
+    // Owned tab is gone — prune ONLY that missing tab ID without cancelling active sibling tabs.
+    await pruneMissingOwnedTab(jobId, job.tabId);
     return false;
   }
 
@@ -1009,7 +1177,9 @@ async function inspectOwnedTabNow(jobId) {
       }
 
       if (domRes.summary) {
-        await handleDomSummary(jobId, domRes.summary, detectedId, domRes.url);
+        await handleDomSummary(jobId, domRes.summary, detectedId, domRes.url, {
+          analysisInProgress: Boolean(domRes.analysisInProgress),
+        });
         return true;
       }
 
@@ -1032,6 +1202,31 @@ async function inspectOwnedTabNow(jobId) {
   return false;
 }
 
+function trackStableCandidate(existing, signature, now) {
+  if (!signature) return { firstSeenAt: now, confirmations: 1, signature: '' };
+  if (existing && existing.signature === signature) {
+    return {
+      signature,
+      firstSeenAt: existing.firstSeenAt || now,
+      confirmations: (existing.confirmations || 1) + 1,
+    };
+  }
+  return {
+    signature,
+    firstSeenAt: now,
+    confirmations: 1,
+  };
+}
+
+function formatProgressText(prefix, progress, elapsedSec) {
+  const evaluated = progress?.evaluatedCount ?? progress?.analyzedPlies;
+  const total = progress?.movesCount ?? progress?.totalPlies;
+  if (typeof evaluated === 'number' && typeof total === 'number' && total > 0 && evaluated > 0) {
+    return `${prefix} (${evaluated}/${total} moves, ${elapsedSec}s)`;
+  }
+  return `${prefix} (${elapsedSec}s)`;
+}
+
 /**
  * Execute one persisted, idempotent tick for an active job (safe across MV3 SW restarts).
  */
@@ -1047,11 +1242,23 @@ async function runJobTick(jobId) {
     const now = Date.now();
     const timeout = isJobTimedOut(job, now);
     if (timeout?.timedOut) {
-      if (job.pendingDomSummary) {
+      // On timeout, only finalize from DOM if the DOM summary is genuinely complete and stable.
+      if (
+        job.pendingDomSummary &&
+        job.domAnalysisInProgress !== true &&
+        isDomSummaryComplete(job.pendingDomSummary) &&
+        (job.domSummaryStableCount || 0) >= TIMING.MIN_STABLE_CONFIRMATIONS &&
+        now - (job.domSummaryStableSince || now) >= TIMING.COMPLETION_GRACE_MS
+      ) {
         await finalizeCompletedJob(jobId, buildResultFromDomSummary(job, job.pendingDomSummary));
         return;
       }
-      await failJob(jobId, timeout.message, { closeOwnedPreRedirect: !job.lichessGameId });
+      const p = job.partialProgress;
+      const suffix =
+        p && p.movesCount > 0 && p.evaluatedCount > 0
+          ? ` (last seen: ${p.evaluatedCount}/${p.movesCount} moves evaluated)`
+          : '';
+      await failJob(jobId, `${timeout.message}${suffix}`, { closeOwnedPreRedirect: !job.lichessGameId });
       return;
     }
 
@@ -1075,11 +1282,14 @@ async function runJobTick(jobId) {
     if (job.status === 'analyzing' && job.lichessGameId) {
       const attempt = (job.pollAttempts || 0) + 1;
       const forceStrategy = job.pendingDomSummary
-        ? (['api', 'ids', 'pgn'][(job.domApiRetries || 0) % 3])
+        ? (['api', 'ids', 'web', 'pgn'][(job.domApiRetries || 0) % 4])
         : null;
 
       const fetched = await fetchLichessAnalysisTick(job.lichessGameId, job.pgn, attempt, forceStrategy);
-      if (fetched.result) {
+      const tickNow = Date.now();
+
+      // 1. Strictly complete JSON API export — safe to finalize immediately.
+      if (fetched.kind === 'complete' && fetched.result) {
         const enriched = job.pendingDomSummary
           ? mergeDomSummaryIntoResult(fetched.result, job.pendingDomSummary, job)
           : fetched.result;
@@ -1091,42 +1301,131 @@ async function runJobTick(jobId) {
       const freshJob = freshStore.jobsById[jobId];
       if (!freshJob || freshJob.status !== 'analyzing') return;
 
-      // If we already captured DOM summary, retry API briefly so we preserve eval graph & key moments,
-      // then finalize cleanly with DOM summary (including Opening/Middlegame/Endgame accuracy!).
-      if (freshJob.pendingDomSummary) {
-        const nextRetries = (freshJob.domApiRetries || 0) + 1;
-        const updated = { ...freshJob, domApiRetries: nextRetries };
-        if (shouldFinalizeWithDomFallback(updated, Date.now())) {
-          await finalizeCompletedJob(jobId, buildResultFromDomSummary(updated, updated.pendingDomSummary));
+      const elapsedSec = Math.round((tickNow - (freshJob.analysisStartedAt || freshJob.createdAt)) / 1000);
+
+      // 2. Near-complete JSON export (e.g. final mate ply omitted / accuracy missing on tiny game).
+      //    Wait until identical across consecutive polls AND >= 20s stability grace window.
+      if (fetched.kind === 'near_complete' && fetched.result && fetched.completion) {
+        const nextCand = trackStableCandidate(
+          freshJob.pendingApiCandidate,
+          fetched.completion.signature,
+          tickNow
+        );
+        if (shouldAcceptStableCandidate(nextCand, tickNow, TIMING.COMPLETION_GRACE_MS)) {
+          const enriched = freshJob.pendingDomSummary
+            ? mergeDomSummaryIntoResult(fetched.result, freshJob.pendingDomSummary, freshJob)
+            : fetched.result;
+          await finalizeCompletedJob(jobId, enriched);
           return;
         }
         await updateJob(jobId, {
           pollAttempts: attempt,
-          domApiRetries: nextRetries,
-          nextPollAt: Date.now() + getPollDelayMs(attempt, { rateLimited: fetched.rateLimited, hasDomSummary: true }),
-          statusMessage: fetched.rateLimited
-            ? 'Rate limited by Lichess — finalizing shortly...'
-            : 'Fetching eval graph & move breakdown from Lichess...',
+          pendingApiCandidate: nextCand,
+          partialProgress: {
+            evaluatedCount: fetched.completion.evaluatedCount,
+            movesCount: fetched.completion.movesCount,
+          },
+          nextPollAt: tickNow + getPollDelayMs(attempt, { nearComplete: true }),
+          statusMessage: formatProgressText(
+            'Confirming final Lichess analysis...',
+            fetched.completion,
+            elapsedSec
+          ),
         });
         return;
       }
 
-      // Check owned tab DOM (only if we haven't captured DOM summary yet and API returned nothing).
-      if (freshJob.tabId != null && attempt >= 1) {
-        await inspectOwnedTabNow(jobId);
-        const afterDom = (await getStore()).jobsById[jobId];
-        if (!afterDom || afterDom.status !== 'analyzing' || afterDom.pendingDomSummary) {
+      // 3. Complete annotated PGN export (secondary fallback when JSON export lags).
+      //    Require stability + 20s grace window so official JSON accuracy/ACPL wins when available.
+      if (fetched.kind === 'pgn_complete' && fetched.result && fetched.completion) {
+        const nextPgnCand = trackStableCandidate(
+          freshJob.pendingPgnCandidate,
+          fetched.completion.signature,
+          tickNow
+        );
+        if (shouldAcceptStableCandidate(nextPgnCand, tickNow, TIMING.COMPLETION_GRACE_MS)) {
+          const enriched = freshJob.pendingDomSummary
+            ? mergeDomSummaryIntoResult(fetched.result, freshJob.pendingDomSummary, freshJob)
+            : fetched.result;
+          await finalizeCompletedJob(jobId, enriched);
           return;
         }
+        await updateJob(jobId, {
+          pollAttempts: attempt,
+          pendingPgnCandidate: nextPgnCand,
+          partialProgress: {
+            evaluatedCount: fetched.completion.analyzedPlies,
+            movesCount: fetched.completion.totalPlies,
+          },
+          nextPollAt: tickNow + getPollDelayMs(attempt, { nearComplete: true }),
+          statusMessage: formatProgressText(
+            'Waiting for official Lichess JSON metrics...',
+            { evaluatedCount: fetched.completion.analyzedPlies, movesCount: fetched.completion.totalPlies },
+            elapsedSec
+          ),
+        });
+        return;
       }
 
-      const elapsedSec = Math.round((Date.now() - (freshJob.analysisStartedAt || freshJob.createdAt)) / 1000);
+      // 4. Partial API/PGN response — NEVER finalize; keep polling and report progress.
+      const progressPatch = fetched.kind === 'partial' && fetched.completion
+        ? {
+            partialProgress: {
+              evaluatedCount: fetched.completion.evaluatedCount ?? fetched.completion.analyzedPlies ?? 0,
+              movesCount: fetched.completion.movesCount ?? fetched.completion.totalPlies ?? 0,
+            },
+            // New progress resets near-complete candidates.
+            pendingApiCandidate: null,
+            pendingPgnCandidate: null,
+          }
+        : {};
+
+      // Check owned tab DOM (to refresh in-progress status or capture complete phase accuracy).
+      if (freshJob.tabId != null) {
+        await inspectOwnedTabNow(jobId);
+      }
+
+      const afterDom = (await getStore()).jobsById[jobId];
+      if (!afterDom || afterDom.status !== 'analyzing') return;
+
+      // 5. Last-resort DOM summary fallback (ONLY after extended grace + not in progress + both sides + 20s stability).
+      if (afterDom.pendingDomSummary) {
+        const nextRetries = (afterDom.domApiRetries || 0) + 1;
+        const candidateJob = {
+          ...afterDom,
+          ...progressPatch,
+          domApiRetries: nextRetries,
+        };
+        if (shouldFinalizeWithDomFallback(candidateJob, tickNow)) {
+          await finalizeCompletedJob(
+            jobId,
+            buildResultFromDomSummary(candidateJob, candidateJob.pendingDomSummary)
+          );
+          return;
+        }
+        const effectiveProgress = progressPatch.partialProgress || afterDom.partialProgress;
+        await updateJob(jobId, {
+          ...progressPatch,
+          pollAttempts: attempt,
+          domApiRetries: nextRetries,
+          nextPollAt: tickNow + getPollDelayMs(attempt, { rateLimited: fetched.rateLimited, hasDomSummary: true }),
+          statusMessage: fetched.rateLimited
+            ? 'Rate limited by Lichess — waiting before retry...'
+            : afterDom.domAnalysisInProgress
+              ? formatProgressText('Lichess Stockfish still analyzing...', effectiveProgress, elapsedSec)
+              : formatProgressText('Waiting for full Lichess eval graph...', effectiveProgress, elapsedSec),
+        });
+        return;
+      }
+
+      const effectiveProgress = progressPatch.partialProgress || afterDom.partialProgress;
       await updateJob(jobId, {
+        ...progressPatch,
         pollAttempts: attempt,
-        nextPollAt: Date.now() + getPollDelayMs(attempt, { rateLimited: fetched.rateLimited }),
+        nextPollAt: tickNow + getPollDelayMs(attempt, { rateLimited: fetched.rateLimited }),
         statusMessage: fetched.rateLimited
           ? 'Rate limited by Lichess — backing off...'
-          : `Lichess Stockfish analyzing... (${elapsedSec}s)`,
+          : formatProgressText('Lichess Stockfish analyzing...', effectiveProgress, elapsedSec),
       });
     }
   } finally {
@@ -1184,22 +1483,35 @@ async function reconcileActiveJobs() {
     const store = await getStore();
     const now = Date.now();
 
-    // Clean up stale ownedTabs entries for dead/terminal jobs (never closes user tabs).
-    const staleTabIds = [];
-    for (const [tabIdStr, entry] of Object.entries(store.ownedTabs)) {
+    // Sweep any leftover unvisited owned tabs belonging to completed/cancelled jobs
+    // (recovers cleanly if the MV3 service worker suspended right before tab removal).
+    const terminalJobIdsToClean = new Set();
+    for (const entry of Object.values(store.ownedTabs)) {
       const job = store.jobsById[entry?.jobId];
-      const isDead =
-        !job ||
-        ((job.status === 'completed' || job.status === 'cancelled') &&
-          now - (job.updatedAt || entry.createdAt || now) > TIMING.STALE_OWNED_TAB_MS);
-      if (isDead) staleTabIds.push(tabIdStr);
+      if (job && (job.status === 'completed' || job.status === 'cancelled')) {
+        terminalJobIdsToClean.add(job.jobId);
+      }
     }
-    if (staleTabIds.length > 0) {
+    for (const jobId of terminalJobIdsToClean) {
+      const job = (await getStore()).jobsById[jobId];
+      if (job) {
+        await releaseOwnedTabs(jobId, job.status);
+      }
+    }
+
+    // Clean up orphaned ownedTabs entries whose job record no longer exists (never closes user tabs).
+    const freshStore = await getStore();
+    const orphanTabIds = [];
+    for (const [tabIdStr, entry] of Object.entries(freshStore.ownedTabs)) {
+      const job = freshStore.jobsById[entry?.jobId];
+      if (!job) orphanTabIds.push(tabIdStr);
+    }
+    if (orphanTabIds.length > 0) {
       await withStoreLock(async () => {
         const s = await getStore();
         const nextOwned = { ...s.ownedTabs };
         const nextMap = { ...s.tabToJobId };
-        for (const id of staleTabIds) {
+        for (const id of orphanTabIds) {
           delete nextOwned[id];
           delete nextMap[id];
         }
@@ -1239,8 +1551,16 @@ async function startAnalysisJob(payload, senderTab = null) {
   const preflight = await withStoreLock(async () => {
     const store = await getStore();
 
-    // Return cached analysis unless force=true.
+    // Return cached analysis unless force=true (also sweep any stray unvisited owned tabs for this game).
     if (!payload.force && store.analyzedByKey[dedupeKey]) {
+      const strayJobIds = [];
+      for (const [id, existing] of Object.entries(store.jobsById)) {
+        if (existing.dedupeKey === dedupeKey && existing.status !== 'analyzing') {
+          if (getOwnedTabIdsForJob(store.ownedTabs, existing).length > 0) {
+            strayJobIds.push(id);
+          }
+        }
+      }
       const cached = store.analyzedByKey[dedupeKey];
       const cachedJob = {
         jobId: cached.jobId || crypto.randomUUID(),
@@ -1260,6 +1580,7 @@ async function startAnalysisJob(payload, senderTab = null) {
         createdAt: cached.completedAt || Date.now(),
         updatedAt: Date.now(),
         tabId: null,
+        ownedTabIds: [],
         tabOwnedByExtension: false,
         lichessGameId: cached.lichessGameId,
         lichessUrl: cached.lichessUrl,
@@ -1269,7 +1590,7 @@ async function startAnalysisJob(payload, senderTab = null) {
       };
       const nextJobs = pruneJobs({ ...store.jobsById, [cachedJob.jobId]: cachedJob }, cachedJob.jobId);
       await setStore({ jobsById: nextJobs, latestJobId: cachedJob.jobId });
-      return { kind: 'cached', job: cachedJob };
+      return { kind: 'cached', job: cachedJob, strayJobIds };
     }
 
     // Return active job if already running for this exact game.
@@ -1282,12 +1603,13 @@ async function startAnalysisJob(payload, senderTab = null) {
       }
     }
 
-    // Collect superseded jobs for this same game so we can safely close their unvisited owned tabs.
+    // Collect superseded jobs for this same game so we can safely close ALL their unvisited owned tabs.
     const supersededJobIds = [];
     const nextJobsMap = { ...store.jobsById };
     if (payload.force) {
       for (const [id, existing] of Object.entries(nextJobsMap)) {
-        if (existing.dedupeKey === dedupeKey && existing.tabId != null && existing.status !== 'completed') {
+        const hasOwned = getOwnedTabIdsForJob(store.ownedTabs, existing).length > 0;
+        if (existing.dedupeKey === dedupeKey && (hasOwned || existing.tabId != null) && existing.status !== 'completed') {
           if (ACTIVE_STATUSES.has(existing.status) || USER_ACTION_STATUSES.has(existing.status)) {
             nextJobsMap[id] = {
               ...existing,
@@ -1342,10 +1664,18 @@ async function startAnalysisJob(payload, senderTab = null) {
       pollAttempts: 0,
       domApiRetries: 0,
       domSummaryCapturedAt: null,
+      domSummarySignature: null,
+      domSummaryStableSince: null,
+      domSummaryStableCount: 0,
+      domAnalysisInProgress: false,
       pendingDomSummary: null,
+      pendingApiCandidate: null,
+      pendingPgnCandidate: null,
+      partialProgress: null,
       unexpectedSeenAt: null,
       notifiedStatus: null,
       tabId: null,
+      ownedTabIds: [],
       tabOwnedByExtension: false,
       lichessGameId: null,
       lichessUrl: null,
@@ -1364,6 +1694,9 @@ async function startAnalysisJob(payload, senderTab = null) {
   });
 
   if (preflight.kind === 'cached') {
+    for (const oldId of preflight.strayJobIds || []) {
+      await releaseOwnedTabs(oldId, 'completed');
+    }
     updateBadgeForJob(preflight.job);
     await broadcastJobUpdate(preflight.job);
     return { ok: true, cached: true, job: sanitizeJobForClient(preflight.job) };
@@ -1415,12 +1748,14 @@ async function startAnalysisJob(payload, senderTab = null) {
           jobId: job.jobId,
           createdAt: Date.now(),
           userVisited: Boolean(shouldFocus),
+          role: 'paste',
         },
       };
       const nextMap = { ...store.tabToJobId, [String(tab.id)]: job.jobId };
       const nextJob = {
         ...existing,
         tabId: tab.id,
+        ownedTabIds: uniqueTabIds([...(existing.ownedTabIds || []), tab.id]),
         tabOwnedByExtension: true,
         statusMessage: 'Submitting PGN to lichess.org/paste...',
         updatedAt: Date.now(),
@@ -1528,6 +1863,7 @@ async function handleLichessGameDetected(jobId, lichessGameId, lichessUrl) {
 }
 
 // Track child tabs spawned directly by an unvisited extension-owned tab (e.g. target="_blank").
+// Preserves the parent tab ID in job.ownedTabIds so BOTH tabs are cleaned up on completion.
 chrome.tabs.onCreated.addListener(async (newTab) => {
   if (newTab?.id == null || newTab.openerTabId == null) return;
   await withStoreLock(async () => {
@@ -1543,6 +1879,7 @@ chrome.tabs.onCreated.addListener(async (newTab) => {
         jobId: job.jobId,
         createdAt: Date.now(),
         userVisited: false,
+        role: 'child',
       },
     };
     const nextMap = { ...store.tabToJobId, [String(newTab.id)]: job.jobId };
@@ -1554,13 +1891,60 @@ chrome.tabs.onCreated.addListener(async (newTab) => {
         [job.jobId]: {
           ...job,
           tabId: newTab.id,
+          ownedTabIds: uniqueTabIds([...(job.ownedTabIds || []), newTab.openerTabId, newTab.id]),
           tabOwnedByExtension: true,
           updatedAt: Date.now(),
         },
       },
     });
   });
+  // Keep spawned background tab from being discarded by Memory Saver while analysis runs.
+  chrome.tabs.update(newTab.id, { autoDiscardable: false }).catch(() => {});
 });
+
+// Transfer ownership seamlessly when Chrome swaps a prerendered/speculative tab ID.
+if (chrome.tabs.onReplaced?.addListener) {
+  chrome.tabs.onReplaced.addListener(async (addedTabId, removedTabId) => {
+    if (addedTabId == null || removedTabId == null) return;
+    await withStoreLock(async () => {
+      const store = await getStore();
+      const oldKey = String(removedTabId);
+      const oldOwned = store.ownedTabs[oldKey];
+      if (!oldOwned) return;
+
+      const job = store.jobsById[oldOwned.jobId];
+      const nextOwned = { ...store.ownedTabs };
+      const nextMap = { ...store.tabToJobId };
+      delete nextOwned[oldKey];
+      delete nextMap[oldKey];
+      nextOwned[String(addedTabId)] = {
+        ...oldOwned,
+        role: 'replaced',
+        replacedFrom: removedTabId,
+      };
+      nextMap[String(addedTabId)] = oldOwned.jobId;
+
+      const patch = { ownedTabs: nextOwned, tabToJobId: nextMap };
+      if (job) {
+        const nextIds = uniqueTabIds(
+          (job.ownedTabIds || []).filter((id) => id !== removedTabId).concat(addedTabId)
+        );
+        patch.jobsById = {
+          ...store.jobsById,
+          [job.jobId]: {
+            ...job,
+            tabId: job.tabId === removedTabId ? addedTabId : job.tabId,
+            ownedTabIds: nextIds,
+            tabOwnedByExtension: true,
+            updatedAt: Date.now(),
+          },
+        };
+      }
+      await setStore(patch);
+    });
+    chrome.tabs.update(addedTabId, { autoDiscardable: false }).catch(() => {});
+  });
+}
 
 // Mark an owned tab as user-visited if the user switches to it, so auto-close never yanks it away.
 chrome.tabs.onActivated.addListener(async ({ tabId }) => {
@@ -1663,9 +2047,22 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
       return null;
     }
 
+    const remainingIds = uniqueTabIds(
+      getOwnedTabIdsForJob(nextOwned, { ...job, tabId: null })
+    );
+    const nextPrimaryTabId = job.tabId === tabId
+      ? (remainingIds[remainingIds.length - 1] ?? null)
+      : job.tabId;
+
     // If we closed the tab ourselves, only clean up tracking entries.
     if (closedByUs) {
-      const nextJob = job.tabId === tabId ? { ...job, tabId: null, updatedAt: Date.now() } : job;
+      const nextJob = {
+        ...job,
+        tabId: nextPrimaryTabId,
+        ownedTabIds: remainingIds,
+        ...(remainingIds.length === 0 && job.status === 'completed' ? { tabClosedAt: job.tabClosedAt || Date.now() } : {}),
+        updatedAt: Date.now(),
+      };
       await setStore({
         ownedTabs: nextOwned,
         tabToJobId: nextMap,
@@ -1674,11 +2071,15 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
       return null;
     }
 
-    // If the user closed the paste tab before Lichess created a game ID, cancel cleanly.
-    if (job.tabId === tabId && (job.status === 'opening_paste' || job.status === 'submitting' || job.status === 'waiting_redirect')) {
+    // If the user closed the LAST paste tab before Lichess created a game ID, cancel cleanly.
+    if (
+      remainingIds.length === 0 &&
+      (job.status === 'opening_paste' || job.status === 'submitting' || job.status === 'waiting_redirect')
+    ) {
       const nextJob = {
         ...job,
         tabId: null,
+        ownedTabIds: [],
         status: 'cancelled',
         statusMessage: 'Lichess tab was closed before submission finished.',
         nextPollAt: null,
@@ -1693,8 +2094,13 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
       return nextJob;
     }
 
-    // If the game ID was already created on Lichess servers, keep polling without a tab!
-    const nextJob = job.tabId === tabId ? { ...job, tabId: null, updatedAt: Date.now() } : job;
+    // Either a sibling owned tab is still open, or gameId was already created on Lichess servers.
+    const nextJob = {
+      ...job,
+      tabId: nextPrimaryTabId,
+      ownedTabIds: remainingIds,
+      updatedAt: Date.now(),
+    };
     await setStore({
       ownedTabs: nextOwned,
       tabToJobId: nextMap,
@@ -1770,7 +2176,27 @@ if (chrome.runtime.onStartup) {
 }
 
 if (chrome.runtime.onInstalled) {
-  chrome.runtime.onInstalled.addListener(() => {
+  chrome.runtime.onInstalled.addListener(async () => {
+    // One-time migration for pre-v1.1 installs where autoCloseTab defaulted to false
+    // and may have been persisted unintentionally when saving another setting.
+    try {
+      await withStoreLock(async () => {
+        const raw = await chrome.storage.local.get('settings');
+        const saved = raw?.settings;
+        if (saved && (saved.settingsVersion || 0) < 2) {
+          await setStore({
+            settings: {
+              ...DEFAULT_SETTINGS,
+              ...saved,
+              autoCloseTab: true,
+              settingsVersion: 2,
+            },
+          });
+        }
+      });
+    } catch {
+      // Ignore migration errors.
+    }
     reconcileActiveJobs().catch(() => {});
   });
 }
@@ -1791,7 +2217,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
         case 'UPDATE_SETTINGS': {
           const store = await getStore();
-          const settings = { ...store.settings, ...(msg.patch || {}) };
+          const settings = { ...store.settings, ...(msg.patch || {}), settingsVersion: 2 };
           await setStore({ settings });
           // Push updated settings live to open Chess.com tabs.
           chrome.tabs.query({ url: 'https://www.chess.com/*' }).then((tabs) => {
@@ -2101,7 +2527,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             sendResponse({ ok: true, stop: true });
             return;
           }
-          await handleDomSummary(msg.jobId, msg.summary, msg.lichessGameId || null, msg.url || msg.canonicalUrl || null);
+          await handleDomSummary(
+            msg.jobId,
+            msg.summary,
+            msg.lichessGameId || null,
+            msg.url || msg.canonicalUrl || null,
+            { analysisInProgress: Boolean(msg.analysisInProgress) }
+          );
           sendResponse({ ok: true });
           return;
         }
