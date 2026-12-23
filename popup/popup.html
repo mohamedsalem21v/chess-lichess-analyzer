@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Chess.com → Lichess Analyzer</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <img src="../icons/icon32.png" alt="" class="logo" />
+        <div>
+          <div class="title">Chess.com → Lichess</div>
+          <div class="subtitle">Computer Analysis Bridge</div>
+        </div>
+      </div>
+      <div class="status-pill" id="login-hint" title="Uses your Lichess session on lichess.org/paste">
+        <span class="dot"></span>
+        <span>Ready</span>
+      </div>
+    </header>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="latest" role="tab" aria-selected="true">Latest</button>
+      <button class="tab" data-tab="history" role="tab" aria-selected="false">History</button>
+      <button class="tab" data-tab="settings" role="tab" aria-selected="false">Settings</button>
+    </nav>
+
+    <main class="content">
+      <!-- Latest / Action Tab -->
+      <section class="panel active" id="panel-latest">
+        <div class="quick-actions">
+          <button class="btn primary full" id="btn-analyze-tab">
+            Analyze Current Chess.com Game
+          </button>
+          <button class="btn ghost full" id="btn-toggle-manual">
+            Paste PGN Manually
+          </button>
+        </div>
+
+        <div class="manual-box hidden" id="manual-box">
+          <textarea
+            id="manual-pgn"
+            rows="5"
+            placeholder="Paste a Chess.com PGN here to submit to lichess.org/paste..."
+          ></textarea>
+          <div class="manual-actions">
+            <button class="btn primary" id="btn-submit-manual">Analyze via Lichess</button>
+            <button class="btn ghost" id="btn-cancel-manual">Close</button>
+          </div>
+        </div>
+
+        <div id="latest-container"></div>
+      </section>
+
+      <!-- History Tab -->
+      <section class="panel" id="panel-history">
+        <div class="history-toolbar">
+          <span class="section-title" id="history-count">Recent Games</span>
+          <button class="link-btn danger" id="btn-clear-history">Clear all</button>
+        </div>
+        <div id="history-list" class="history-list"></div>
+      </section>
+
+      <!-- Settings Tab -->
+      <section class="panel" id="panel-settings">
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Auto-analyze finished games</div>
+            <div class="setting-desc">Automatically send PGN to Lichess when a Chess.com game ends.</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="opt-auto-analyze" />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Run Lichess tab in background</div>
+            <div class="setting-desc">Keep focus on Chess.com while Lichess analyzes the game.</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="opt-bg-tab" />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Auto-close Lichess tab when done</div>
+            <div class="setting-desc">Close the temporary tab once results appear in the overlay.</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="opt-auto-close" />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Show Chess.com overlay panel</div>
+            <div class="setting-desc">Display accuracy, eval graph, and blunders right over Chess.com.</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="opt-show-overlay" />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="setting-field">
+          <label for="opt-username" class="setting-label">Chess.com username (optional)</label>
+          <div class="setting-desc">Improves Public API lookup speed and highlights your color.</div>
+          <div class="input-row">
+            <input type="text" id="opt-username" placeholder="e.g. MagnusCarlsen" autocomplete="off" />
+            <button class="btn primary small" id="btn-save-username">Save</button>
+          </div>
+        </div>
+
+        <div class="info-box">
+          <strong>Tip:</strong> Sign in to your free
+          <a href="#" id="link-lichess-login">Lichess account</a> so
+          <code>lichess.org/paste</code> can enable server-side computer analysis.
+        </div>
+      </section>
+    </main>
+
+    <div class="toast hidden" id="toast"></div>
+
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

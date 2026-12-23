@@ -1,0 +1,74 @@
+# Chess.com → Lichess Analyzer (Chrome / Edge / Brave Extension)
+
+A Manifest V3 browser extension that automatically detects when your game finishes on **Chess.com**, extracts its PGN, submits it to **Lichess computer analysis** via [`https://lichess.org/paste`](https://lichess.org/paste), and displays the full results right over Chess.com and inside the extension popup.
+
+> Strictly post-game only — it never reads or evaluates moves during an active game.
+
+## Features
+
+- **Automatic game-over detection** on Chess.com live, daily, and game-analysis pages (with SPA navigation support and deduplication so each game is analyzed once).
+- **Multi-strategy PGN extraction**:
+  1. Official Chess.com Public API (`api.chess.com/pub/player/...`)
+  2. Direct Chess.com move-list DOM reconstruction (handles Web Component Shadow DOM & piece figurines)
+  3. Share → PGN modal fallback on manual trigger
+- **True `lichess.org/paste` integration**:
+  - Opens `https://lichess.org/paste` (in a background tab by default, only when initiated by the extension — never touches your own Lichess tabs).
+  - Fills the PGN, enables **"Request a computer analysis"**, and submits the form.
+  - Detects redirects to `https://lichess.org/{gameId}` and polls Lichess until Stockfish finishes analyzing (with JSON export, `_ids` NDJSON, annotated PGN `[%eval]`, and DOM summary fallbacks).
+- **Rich results panel (Shadow DOM overlay on Chess.com + Popup dashboard)**:
+  - **Accuracy %** and **Average Centipawn Loss (ACPL)** for White and Black (highlighting **YOU**)
+  - **Inaccuracy (`?!`), Mistake (`?`), and Blunder (`??`)** counts
+  - Interactive **Advantage Evaluation Graph** (click blunder/mistake dots to jump straight to that move on Lichess!)
+  - **Key Moments list** with filters (`Mine`, `? / ??`, `All`) showing eval swings and best-move suggestions; click any move to open `https://lichess.org/{gameId}#{ply}`
+  - Copy formatted summary or annotated Lichess PGN
+  - Recent games history & live toolbar badge showing your accuracy %
+- **Manual PGN mode** in the popup so you can paste any PGN and send it through the same pipeline.
+- **No build step, no external servers, zero tracking.**
+
+## Installation (Developer Mode)
+
+1. Open your Chromium browser (`chrome://extensions`, `edge://extensions`, or `brave://extensions`).
+2. Enable **Developer mode** (top-right toggle).
+3. Click **Load unpacked**.
+4. Select this folder:
+   ```
+   chess-lichess-analyzer/
+   ```
+5. Make sure you are **signed in to a free Lichess account** (`https://lichess.org/login`) — Lichess requires a logged-in account to run server-side computer analysis on imported games. (If you're signed out, the extension lets you either sign in or import the game anyway to use Lichess's local browser Stockfish.)
+
+## Settings
+
+Click the extension icon → **Settings**:
+
+- **Auto-analyze finished games** (default: On)
+- **Run Lichess tab in background** (default: On)
+- **Auto-close Lichess tab when done** (default: Off)
+- **Show Chess.com overlay panel** (default: On)
+- **Chess.com username (optional)**: speeds up Public API lookup and always highlights your side.
+
+## Project Structure
+
+```
+chess-lichess-analyzer/
+├── manifest.json               # Manifest V3 configuration
+├── background.js               # Service worker: jobs, /paste tab lifecycle, polling, cache
+├── shared/
+│   ├── pgn-utils.js            # PGN parsing, building, validation, URL helpers
+│   └── analysis-parser.js      # Lichess JSON & PGN-eval parsers, win%/accuracy math
+├── content/
+│   ├── chesscom.js             # Game-over detection, PGN extraction, Shadow DOM overlay
+│   └── lichess.js              # Extension-scoped lichess.org/paste auto-submit & DOM fallback
+├── popup/
+│   ├── popup.html
+│   ├── popup.css
+│   └── popup.js
+├── icons/                      # 16, 32, 48, 128 px PNG icons
+└── tests/
+    └── run-tests.mjs           # Pure logic tests (run with `gjs -m` or `node`)
+```
+
+## Notes & Troubleshooting
+
+- **CAPTCHA / verification**: If Lichess ever presents a bot check or verification prompt, the extension pauses and focuses the Lichess tab so you can complete it directly.
+- **Game not showing in overlay yet?**: Chess.com's UI changes periodically; click the extension icon → **Analyze Current Chess.com Game** to trigger extraction (which also checks the Share → PGN dialog), or paste the PGN manually in the popup.
+- **Accuracy source**: Whenever Lichess's API returns server-computed accuracy/ACPL, those exact values are displayed. If a fallback path only receives per-move `[%eval]` tags, accuracy is computed locally using Lichess's published win%-drop formula.
