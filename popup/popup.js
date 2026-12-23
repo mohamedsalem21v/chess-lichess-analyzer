@@ -475,7 +475,7 @@ function renderSettings() {
   const s = appState.settings || {};
   document.getElementById('opt-auto-analyze').checked = s.autoAnalyze !== false;
   document.getElementById('opt-bg-tab').checked = s.openInBackground !== false;
-  document.getElementById('opt-auto-close').checked = Boolean(s.autoCloseTab);
+  document.getElementById('opt-auto-close').checked = s.autoCloseTab !== false;
   document.getElementById('opt-show-overlay').checked = s.showOverlay !== false;
   document.getElementById('opt-username').value = s.chessComUsername || '';
 }

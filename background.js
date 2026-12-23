@@ -13,11 +13,23 @@ import {
   parseLichessAnnotatedPgn,
   parseLichessGameJson,
 } from './shared/analysis-parser.js';
+import {
+  ACTIVE_STATUSES,
+  TIMING,
+  USER_ACTION_STATUSES,
+  canSafelyCloseTab,
+  canTransitionJobStatus,
+  classifyLichessTabUrl,
+  getPollDelayMs,
+  isJobTimedOut,
+  shouldFinalizeWithDomFallback,
+  shouldNotifyUser,
+} from './shared/tab-lifecycle.js';
 
 const DEFAULT_SETTINGS = {
   autoAnalyze: true,
   openInBackground: true,
-  autoCloseTab: false,
+  autoCloseTab: true,
   showOverlay: true,
   chessComUsername: '',
 };
@@ -26,6 +38,7 @@ const STORAGE_KEYS = {
   settings: 'settings',
   jobsById: 'jobsById',
   tabToJobId: 'tabToJobId',
+  ownedTabs: 'ownedTabs',
   analyzedByKey: 'analyzedByKey',
   history: 'history',
   latestJobId: 'latestJobId',
@@ -33,11 +46,21 @@ const STORAGE_KEYS = {
 
 const MAX_HISTORY = 25;
 const MAX_JOBS_STORED = 20;
-const ACTIVE_STATUSES = new Set(['opening_paste', 'submitting', 'waiting_redirect', 'analyzing']);
+const JOB_ALARM_NAME = 'chess-lichess-job-tick';
+const NOTIFICATION_PREFIX = 'job-attn:';
 
-// Active in-memory poll tokens to avoid duplicate polling/redirect loops for the same job.
-const activePolls = new Map();
-const activeRedirectWatchers = new Map();
+// Ephemeral in-memory guards (persisted state always lives in chrome.storage.local).
+let storeLockChain = Promise.resolve();
+let wakeupTimer = null;
+let reconciling = false;
+const closingTabIds = new Set();
+const inFlightTicks = new Set();
+
+function withStoreLock(fn) {
+  const next = storeLockChain.then(fn, fn);
+  storeLockChain = next.catch(() => {});
+  return next;
+}
 
 async function getStore() {
   const data = await chrome.storage.local.get(Object.values(STORAGE_KEYS));
@@ -45,6 +68,7 @@ async function getStore() {
     settings: { ...DEFAULT_SETTINGS, ...(data.settings || {}) },
     jobsById: data.jobsById || {},
     tabToJobId: data.tabToJobId || {},
+    ownedTabs: data.ownedTabs || {},
     analyzedByKey: data.analyzedByKey || {},
     history: Array.isArray(data.history) ? data.history : [],
     latestJobId: data.latestJobId || null,
@@ -126,6 +150,7 @@ function sanitizeJobForClient(job) {
     createdAt: job.createdAt,
     updatedAt: job.updatedAt,
     tabId: job.tabId,
+    tabOwnedByExtension: Boolean(job.tabOwnedByExtension),
     lichessGameId: job.lichessGameId,
     lichessUrl: job.lichessUrl,
     error: job.error,
@@ -133,6 +158,37 @@ function sanitizeJobForClient(job) {
     allowAnonymous: Boolean(job.allowAnonymous),
     fromCache: Boolean(job.fromCache),
   };
+}
+
+function clearJobNotification(jobId) {
+  if (!jobId) return;
+  try {
+    if (chrome.notifications?.clear) {
+      chrome.notifications.clear(`${NOTIFICATION_PREFIX}${jobId}`, () => {});
+    }
+  } catch {
+    // Ignore notification errors.
+  }
+}
+
+function notifyUserActionNeeded(job, title, message) {
+  if (!job?.jobId) return;
+  try {
+    if (chrome.notifications?.create) {
+      chrome.notifications.create(`${NOTIFICATION_PREFIX}${job.jobId}`, {
+        type: 'basic',
+        iconUrl: 'icons/icon128.png',
+        title,
+        message,
+        priority: 2,
+      }, () => {
+        // Swallow lastError if notifications are blocked at OS level.
+        void chrome.runtime.lastError;
+      });
+    }
+  } catch {
+    // Ignore if notifications API is unavailable.
+  }
 }
 
 async function broadcastJobUpdate(job) {
@@ -154,23 +210,141 @@ async function broadcastJobUpdate(job) {
   }
 }
 
-async function updateJob(jobId, patch) {
-  const store = await getStore();
-  const existing = store.jobsById[jobId];
-  if (!existing) return null;
-  const updated = {
-    ...existing,
-    ...patch,
-    updatedAt: Date.now(),
-  };
-  const nextJobs = pruneJobs({ ...store.jobsById, [jobId]: updated }, jobId);
-  await setStore({
-    jobsById: nextJobs,
-    latestJobId: jobId,
+async function updateJob(jobId, patch, { enforceTransition = true } = {}) {
+  const updated = await withStoreLock(async () => {
+    const store = await getStore();
+    const existing = store.jobsById[jobId];
+    if (!existing) return null;
+
+    if (
+      enforceTransition &&
+      patch.status &&
+      !canTransitionJobStatus(existing.status, patch.status)
+    ) {
+      return existing;
+    }
+
+    const next = {
+      ...existing,
+      ...patch,
+      updatedAt: Date.now(),
+    };
+    const nextJobs = pruneJobs({ ...store.jobsById, [jobId]: next }, jobId);
+    await setStore({
+      jobsById: nextJobs,
+      latestJobId: jobId,
+    });
+    return next;
   });
+
+  if (!updated) return null;
   updateBadgeForJob(updated);
   await broadcastJobUpdate(updated);
   return updated;
+}
+
+/**
+ * Safely release (and optionally close) a tab strictly owned by the extension.
+ * Never closes pre-existing user tabs, active tabs, or tabs the user switched to.
+ */
+async function releaseOwnedTab(jobId, reason) {
+  const snapshot = await withStoreLock(async () => {
+    const store = await getStore();
+    const job = store.jobsById[jobId];
+    const tabId = job?.tabId;
+    if (!job || tabId == null) return null;
+    const ownedEntry = store.ownedTabs[String(tabId)] || null;
+    return { job, tabId, ownedEntry, settings: store.settings };
+  });
+
+  if (!snapshot) return false;
+  const { tabId, ownedEntry, settings } = snapshot;
+
+  // Never touch tabs we do not strictly own.
+  if (!ownedEntry || ownedEntry.jobId !== jobId) {
+    return false;
+  }
+
+  let tabInfo = null;
+  try {
+    tabInfo = await chrome.tabs.get(tabId);
+  } catch {
+    // Tab is already gone — clean up persisted tracking entries only.
+    await withStoreLock(async () => {
+      const store = await getStore();
+      const nextOwned = { ...store.ownedTabs };
+      const nextMap = { ...store.tabToJobId };
+      if (nextOwned[String(tabId)]?.jobId === jobId) delete nextOwned[String(tabId)];
+      if (nextMap[String(tabId)] === jobId) delete nextMap[String(tabId)];
+      const existing = store.jobsById[jobId];
+      const patch = { ownedTabs: nextOwned, tabToJobId: nextMap };
+      if (existing && existing.tabId === tabId) {
+        patch.jobsById = {
+          ...store.jobsById,
+          [jobId]: { ...existing, tabId: null, updatedAt: Date.now() },
+        };
+      }
+      await setStore(patch);
+    });
+    return false;
+  }
+
+  // Stop content script observers/timers on our owned tab now that the job finished/stopped.
+  chrome.tabs.sendMessage(tabId, { type: 'STOP_MONITORING', jobId }).catch(() => {});
+
+  const shouldClose = await withStoreLock(async () => {
+    const store = await getStore();
+    const latestJob = store.jobsById[jobId];
+    const latestOwned = store.ownedTabs[String(tabId)] || null;
+    if (!latestJob || !latestOwned || latestOwned.jobId !== jobId) return false;
+
+    const allowed = canSafelyCloseTab({
+      tabId,
+      job: latestJob,
+      ownedEntry: latestOwned,
+      tabInfo,
+      settings: store.settings || settings,
+      reason,
+    });
+
+    const nextOwned = { ...store.ownedTabs };
+    const nextMap = { ...store.tabToJobId };
+    delete nextOwned[String(tabId)];
+    if (nextMap[String(tabId)] === jobId) delete nextMap[String(tabId)];
+
+    const nextJobs = {
+      ...store.jobsById,
+      [jobId]: {
+        ...latestJob,
+        ...(allowed ? { tabId: null, tabClosedAt: Date.now() } : { tabReleasedAt: Date.now() }),
+        updatedAt: Date.now(),
+      },
+    };
+
+    await setStore({
+      ownedTabs: nextOwned,
+      tabToJobId: nextMap,
+      jobsById: nextJobs,
+    });
+
+    return allowed;
+  });
+
+  if (shouldClose) {
+    closingTabIds.add(tabId);
+    try {
+      await chrome.tabs.remove(tabId);
+    } catch {
+      // Tab may have been closed concurrently.
+    } finally {
+      setTimeout(() => closingTabIds.delete(tabId), 2000);
+    }
+    return true;
+  }
+
+  // Restore autoDiscardable if leaving an owned tab open for the user.
+  chrome.tabs.update(tabId, { autoDiscardable: true }).catch(() => {});
+  return false;
 }
 
 function getMonthPairsToSearch() {
@@ -320,100 +494,113 @@ async function fetchTextWithTimeout(url, options = {}, timeoutMs = 15000) {
  * Save a completed analysis result to history and cache, then optionally close Lichess tab.
  */
 async function finalizeCompletedJob(jobId, result) {
-  const store = await getStore();
-  const job = store.jobsById[jobId];
-  if (!job || job.status === 'cancelled') return null;
+  const updatedJob = await withStoreLock(async () => {
+    const store = await getStore();
+    const job = store.jobsById[jobId];
+    if (!job || !canTransitionJobStatus(job.status, 'completed')) return null;
 
-  const userColor =
-    job.userColor ||
-    detectUserColor(
-      result.players.white.name,
-      result.players.black.name,
-      store.settings.chessComUsername
-    );
+    const userColor =
+      job.userColor ||
+      detectUserColor(
+        result.players.white.name,
+        result.players.black.name,
+        store.settings.chessComUsername
+      );
 
-  // Merge Chess.com player names if Lichess import left placeholders.
-  if (result.players.white.name === 'White' && job.players?.white) {
-    result.players.white.name = job.players.white;
-  }
-  if (result.players.black.name === 'Black' && job.players?.black) {
-    result.players.black.name = job.players.black;
-  }
+    // Merge Chess.com player names if Lichess import left placeholders.
+    const nextResult = {
+      ...result,
+      players: {
+        white: {
+          ...result.players.white,
+          name: result.players.white.name === 'White' && job.players?.white ? job.players.white : result.players.white.name,
+        },
+        black: {
+          ...result.players.black,
+          name: result.players.black.name === 'Black' && job.players?.black ? job.players.black : result.players.black.name,
+        },
+      },
+    };
 
-  const completedAt = Date.now();
-  const updatedJob = {
-    ...job,
-    userColor,
-    result,
-    status: 'completed',
-    statusMessage: 'Computer analysis complete',
-    error: null,
-    updatedAt: completedAt,
-    completedAt,
-  };
+    const completedAt = Date.now();
+    const next = {
+      ...job,
+      userColor,
+      result: nextResult,
+      status: 'completed',
+      statusMessage: 'Computer analysis complete',
+      error: null,
+      updatedAt: completedAt,
+      completedAt,
+      nextPollAt: null,
+    };
 
-  const cacheKey = job.dedupeKey;
-  const nextAnalyzed = { ...store.analyzedByKey };
-  if (cacheKey) {
-    nextAnalyzed[cacheKey] = {
+    const cacheKey = job.dedupeKey;
+    const nextAnalyzed = { ...store.analyzedByKey };
+    if (cacheKey) {
+      nextAnalyzed[cacheKey] = {
+        jobId,
+        sourceGameId: job.sourceGameId,
+        sourceUrl: job.sourceUrl,
+        lichessGameId: nextResult.lichessGameId,
+        lichessUrl: nextResult.lichessUrl,
+        userColor,
+        result: nextResult,
+        completedAt,
+      };
+    }
+    const cacheEntries = Object.entries(nextAnalyzed);
+    if (cacheEntries.length > 50) {
+      cacheEntries.sort((a, b) => (b[1].completedAt || 0) - (a[1].completedAt || 0));
+      const trimmed = {};
+      for (const [k, v] of cacheEntries.slice(0, 50)) trimmed[k] = v;
+      Object.keys(nextAnalyzed).forEach((k) => {
+        if (!(k in trimmed)) delete nextAnalyzed[k];
+      });
+    }
+
+    const historyItem = {
+      key: cacheKey || jobId,
       jobId,
       sourceGameId: job.sourceGameId,
       sourceUrl: job.sourceUrl,
-      lichessGameId: result.lichessGameId,
-      lichessUrl: result.lichessUrl,
+      lichessGameId: nextResult.lichessGameId,
+      lichessUrl: nextResult.lichessUrl,
+      white: nextResult.players.white.name,
+      black: nextResult.players.black.name,
+      whiteAccuracy: nextResult.players.white.accuracy,
+      blackAccuracy: nextResult.players.black.accuracy,
+      whiteBlunders: nextResult.players.white.blunder,
+      blackBlunders: nextResult.players.black.blunder,
+      result: nextResult.result,
+      opening: nextResult.opening,
       userColor,
-      result,
       completedAt,
     };
-  }
-  // Keep cache bounded.
-  const cacheEntries = Object.entries(nextAnalyzed);
-  if (cacheEntries.length > 50) {
-    cacheEntries.sort((a, b) => (b[1].completedAt || 0) - (a[1].completedAt || 0));
-    const trimmed = {};
-    for (const [k, v] of cacheEntries.slice(0, 50)) trimmed[k] = v;
-    Object.keys(nextAnalyzed).forEach((k) => {
-      if (!(k in trimmed)) delete nextAnalyzed[k];
+    const nextHistory = [
+      historyItem,
+      ...store.history.filter((h) => h.key !== historyItem.key),
+    ].slice(0, MAX_HISTORY);
+
+    const nextJobs = pruneJobs({ ...store.jobsById, [jobId]: next }, jobId);
+    await setStore({
+      jobsById: nextJobs,
+      analyzedByKey: nextAnalyzed,
+      history: nextHistory,
+      latestJobId: jobId,
     });
-  }
-
-  const historyItem = {
-    key: cacheKey || jobId,
-    jobId,
-    sourceGameId: job.sourceGameId,
-    sourceUrl: job.sourceUrl,
-    lichessGameId: result.lichessGameId,
-    lichessUrl: result.lichessUrl,
-    white: result.players.white.name,
-    black: result.players.black.name,
-    whiteAccuracy: result.players.white.accuracy,
-    blackAccuracy: result.players.black.accuracy,
-    whiteBlunders: result.players.white.blunder,
-    blackBlunders: result.players.black.blunder,
-    result: result.result,
-    opening: result.opening,
-    userColor,
-    completedAt,
-  };
-  const nextHistory = [
-    historyItem,
-    ...store.history.filter((h) => h.key !== historyItem.key),
-  ].slice(0, MAX_HISTORY);
-
-  const nextJobs = pruneJobs({ ...store.jobsById, [jobId]: updatedJob }, jobId);
-  await setStore({
-    jobsById: nextJobs,
-    analyzedByKey: nextAnalyzed,
-    history: nextHistory,
-    latestJobId: jobId,
+    return next;
   });
 
+  if (!updatedJob) return null;
+
+  clearJobNotification(jobId);
   updateBadgeForJob(updatedJob);
   await broadcastJobUpdate(updatedJob);
 
-  if (store.settings.autoCloseTab && updatedJob.tabId != null) {
-    chrome.tabs.remove(updatedJob.tabId).catch(() => {});
-  }
+  // Safely close the temporary background Lichess tab if owned, unvisited, and inactive.
+  await releaseOwnedTab(jobId, 'completed');
+  await scheduleNextJobWakeup();
 
   return updatedJob;
 }
@@ -513,165 +700,131 @@ function buildResultFromDomSummary(job, domSummary, explicitGameId = null) {
 }
 
 /**
- * Try fetching a Lichess game's analysis from official API export, web export, _ids NDJSON, and PGN.
+ * Single lightweight request per tick to avoid rate-limiting Lichess.
+ * Rotates gracefully across API JSON, _ids NDJSON, web JSON, and annotated PGN.
  */
-async function tryFetchLichessResultOnce(gameId, pgn) {
-  if (!gameId) return { result: null, rateLimited: false };
+async function fetchLichessAnalysisTick(gameId, pgn, attempt = 1, forceStrategy = null) {
+  if (!gameId) return { result: null, rateLimited: false, status: 0 };
 
-  // 1a. Official API JSON export.
-  const apiUrl = `https://lichess.org/api/game/export/${encodeURIComponent(gameId)}?evals=true&accuracy=true&opening=true&clocks=true`;
-  const apiRes = await fetchJsonWithTimeout(apiUrl, { Accept: 'application/json' });
-  if (apiRes.status === 429) return { result: null, rateLimited: true };
-  if (apiRes.ok && apiRes.data && isLichessAnalysisComplete(apiRes.data)) {
-    const parsed = parseLichessGameJson(apiRes.data, pgn);
-    if (parsed && parsed.hasAnalysis) return { result: parsed, rateLimited: false };
-  }
+  const strategy = forceStrategy || (
+    attempt % 4 === 0
+      ? 'pgn'
+      : attempt % 3 === 0
+        ? 'ids'
+        : attempt % 5 === 0
+          ? 'web'
+          : 'api'
+  );
 
-  // 1b. Web export route with JSON Accept header.
-  const webUrl = `https://lichess.org/game/export/${encodeURIComponent(gameId)}?evals=true&accuracy=true&opening=true&clocks=true&pgnInJson=true`;
-  const webRes = await fetchJsonWithTimeout(webUrl, { Accept: 'application/json' });
-  if (webRes.status === 429) return { result: null, rateLimited: true };
-  if (webRes.ok && webRes.data && isLichessAnalysisComplete(webRes.data)) {
-    const parsed = parseLichessGameJson(webRes.data, pgn);
-    if (parsed && parsed.hasAnalysis) return { result: parsed, rateLimited: false };
-  }
-
-  // 2. _ids NDJSON batch export (works well for imported games).
-  const idsUrl = 'https://lichess.org/api/games/export/_ids?evals=true&accuracy=true&opening=true&clocks=true';
-  const ndjsonRes = await fetchTextWithTimeout(idsUrl, {
-    method: 'POST',
-    headers: {
-      Accept: 'application/x-ndjson',
-      'Content-Type': 'text/plain',
-    },
-    body: gameId,
-  });
-  if (ndjsonRes.status === 429) return { result: null, rateLimited: true };
-  if (ndjsonRes.ok && ndjsonRes.text.trim()) {
-    try {
-      const firstLine = ndjsonRes.text.trim().split('\n')[0];
-      const obj = JSON.parse(firstLine);
-      if (isLichessAnalysisComplete(obj)) {
-        const parsed = parseLichessGameJson(obj, pgn);
-        if (parsed && parsed.hasAnalysis) return { result: parsed, rateLimited: false };
-      }
-    } catch {
-      // Ignore NDJSON parse issues.
+  if (strategy === 'api') {
+    const url = `https://lichess.org/api/game/export/${encodeURIComponent(gameId)}?evals=true&accuracy=true&opening=true&clocks=true`;
+    const res = await fetchJsonWithTimeout(url, { Accept: 'application/json' });
+    if (res.status === 429) return { result: null, rateLimited: true, status: 429 };
+    if (res.ok && res.data && isLichessAnalysisComplete(res.data)) {
+      const parsed = parseLichessGameJson(res.data, pgn);
+      if (parsed && parsed.hasAnalysis) return { result: parsed, rateLimited: false, status: res.status };
     }
+    return { result: null, rateLimited: false, status: res.status };
   }
 
-  // 3. PGN export with inline [%eval] comments.
+  if (strategy === 'web') {
+    const url = `https://lichess.org/game/export/${encodeURIComponent(gameId)}?evals=true&accuracy=true&opening=true&clocks=true&pgnInJson=true`;
+    const res = await fetchJsonWithTimeout(url, { Accept: 'application/json' });
+    if (res.status === 429) return { result: null, rateLimited: true, status: 429 };
+    if (res.ok && res.data && isLichessAnalysisComplete(res.data)) {
+      const parsed = parseLichessGameJson(res.data, pgn);
+      if (parsed && parsed.hasAnalysis) return { result: parsed, rateLimited: false, status: res.status };
+    }
+    return { result: null, rateLimited: false, status: res.status };
+  }
+
+  if (strategy === 'ids') {
+    const url = 'https://lichess.org/api/games/export/_ids?evals=true&accuracy=true&opening=true&clocks=true';
+    const res = await fetchTextWithTimeout(url, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/x-ndjson',
+        'Content-Type': 'text/plain',
+      },
+      body: gameId,
+    });
+    if (res.status === 429) return { result: null, rateLimited: true, status: 429 };
+    if (res.ok && res.text.trim()) {
+      try {
+        const firstLine = res.text.trim().split('\n')[0];
+        const obj = JSON.parse(firstLine);
+        if (isLichessAnalysisComplete(obj)) {
+          const parsed = parseLichessGameJson(obj, pgn);
+          if (parsed && parsed.hasAnalysis) return { result: parsed, rateLimited: false, status: res.status };
+        }
+      } catch {
+        // Ignore NDJSON parse issues.
+      }
+    }
+    return { result: null, rateLimited: false, status: res.status };
+  }
+
   const pgnUrl = `https://lichess.org/game/export/${encodeURIComponent(gameId)}?evals=true&clocks=true&opening=true`;
-  const pgnRes = await fetchTextWithTimeout(pgnUrl, {
+  const res = await fetchTextWithTimeout(pgnUrl, {
     headers: { Accept: 'application/x-chess-pgn, text/plain' },
   });
-  if (pgnRes.status === 429) return { result: null, rateLimited: true };
-  if (pgnRes.ok && pgnRes.text.includes('[%eval')) {
-    const parsedPgn = parseLichessAnnotatedPgn(pgnRes.text, {
+  if (res.status === 429) return { result: null, rateLimited: true, status: 429 };
+  if (res.ok && res.text.includes('[%eval')) {
+    const parsedPgn = parseLichessAnnotatedPgn(res.text, {
       lichessGameId: gameId,
       lichessUrl: `https://lichess.org/${gameId}`,
     });
-    if (parsedPgn && parsedPgn.hasAnalysis) return { result: parsedPgn, rateLimited: false };
+    if (parsedPgn && parsedPgn.hasAnalysis) return { result: parsedPgn, rateLimited: false, status: res.status };
   }
-
-  return { result: null, rateLimited: false };
+  return { result: null, rateLimited: false, status: res.status };
 }
 
-/**
- * Poll Lichess export API (JSON, _ids NDJSON, and annotated PGN fallbacks) until analysis completes.
- */
-async function pollLichessAnalysis(jobId) {
-  if (activePolls.has(jobId)) return;
-  const pollToken = Symbol('poll');
-  activePolls.set(jobId, pollToken);
+async function handleNeedsUserAction(jobId, status, message, title) {
+  const updated = await updateJob(jobId, {
+    status,
+    statusMessage: message,
+    error: message,
+    nextPollAt: null,
+  });
+  if (!updated) return null;
 
-  const maxAttempts = 28; // ~2 minutes with gentle backoff
-  let attempt = 0;
-
-  try {
-    while (activePolls.get(jobId) === pollToken && attempt < maxAttempts) {
-      attempt += 1;
-      const store = await getStore();
-      const job = store.jobsById[jobId];
-      if (!job || job.status === 'cancelled' || job.status === 'completed' || !job.lichessGameId) {
-        break;
-      }
-
-      const gameId = job.lichessGameId;
-      const fetched = await tryFetchLichessResultOnce(gameId, job.pgn);
-
-      if (fetched.result) {
-        const enriched = job.pendingDomSummary
-          ? mergeDomSummaryIntoResult(fetched.result, job.pendingDomSummary, job)
-          : fetched.result;
-        await finalizeCompletedJob(jobId, enriched);
-        break;
-      }
-
-      if (fetched.rateLimited) {
-        await updateJob(jobId, { statusMessage: 'Rate limited by Lichess — backing off...' });
-        await sleep(12000);
-        continue;
-      }
-
-      // Ask the open Lichess tab for DOM summary right away (don't wait until attempt 4).
-      if (job.tabId != null) {
-        try {
-          const domRes = await chrome.tabs.sendMessage(job.tabId, {
-            type: 'CHECK_ANALYSIS_DOM',
-            jobId,
-            lichessGameId: gameId,
-          });
-          if (domRes?.summary && (domRes.summary.white?.acpl != null || domRes.summary.black?.acpl != null)) {
-            await handleDomSummary(jobId, domRes.summary, domRes.lichessGameId || gameId, domRes.url);
-            break;
-          }
-        } catch {
-          // Tab might still be loading or closed.
-        }
-      }
-
-      const elapsedSec = Math.round((Date.now() - (job.analysisStartedAt || job.createdAt)) / 1000);
-      await updateJob(jobId, {
-        statusMessage: `Lichess Stockfish analyzing... (${elapsedSec}s)`,
-      });
-
-      const delay = attempt <= 4 ? 2500 : attempt <= 10 ? 4000 : 6000;
-      await sleep(delay);
-    }
-
-    const finalStore = await getStore();
-    const finalJob = finalStore.jobsById[jobId];
-    if (
-      activePolls.get(jobId) === pollToken &&
-      finalJob &&
-      finalJob.status === 'analyzing'
-    ) {
-      if (finalJob.pendingDomSummary) {
-        await finalizeCompletedJob(
-          jobId,
-          buildResultFromDomSummary(finalJob, finalJob.pendingDomSummary)
-        );
-      } else {
-        await updateJob(jobId, {
-          status: 'error',
-          error: 'Timed out waiting for Lichess computer analysis results. Open the Lichess game tab to check progress or click Retry.',
-          statusMessage: 'Analysis timed out',
-        });
-      }
-    }
-  } finally {
-    if (activePolls.get(jobId) === pollToken) {
-      activePolls.delete(jobId);
-    }
+  // Notify cleanly without stealing tab focus.
+  if (shouldNotifyUser(updated, status)) {
+    notifyUserActionNeeded(updated, title, message);
+    await updateJob(jobId, { notifiedStatus: status }, { enforceTransition: false });
   }
+
+  await scheduleNextJobWakeup();
+  return updated;
+}
+
+async function failJob(jobId, message, { closeOwnedPreRedirect = true } = {}) {
+  const updated = await updateJob(jobId, {
+    status: 'error',
+    statusMessage: 'Analysis failed',
+    error: message,
+    nextPollAt: null,
+  });
+  if (!updated) return null;
+
+  if (closeOwnedPreRedirect && !updated.lichessGameId) {
+    await releaseOwnedTab(jobId, 'pre_redirect_error');
+  }
+  await scheduleNextJobWakeup();
+  return updated;
 }
 
 async function handleDomSummary(jobId, domSummary, explicitGameId = null, tabUrl = null) {
   const store = await getStore();
   const job = store.jobsById[jobId];
-  if (!job || job.status === 'cancelled' || job.status === 'completed') return;
-  if (!domSummary || (domSummary.white?.acpl == null && domSummary.black?.acpl == null && domSummary.white?.accuracy == null && domSummary.black?.accuracy == null)) {
+  if (!job || !canTransitionJobStatus(job.status, 'analyzing')) return;
+  if (
+    !domSummary ||
+    (domSummary.white?.acpl == null &&
+      domSummary.black?.acpl == null &&
+      domSummary.white?.accuracy == null &&
+      domSummary.black?.accuracy == null)
+  ) {
     return;
   }
 
@@ -681,164 +834,398 @@ async function handleDomSummary(jobId, domSummary, explicitGameId = null, tabUrl
     job.lichessGameId ||
     null;
 
-  // Save DOM summary immediately so phaseAccuracy (Opening/Middlegame/Endgame) is never lost.
-  await updateJob(jobId, {
+  // Persist DOM summary immediately (preserving Opening/Middlegame/Endgame phase accuracy),
+  // then give the API export a short grace window so we keep the eval graph & key moments.
+  const firstCapture = !job.pendingDomSummary;
+  const nextDomState = {
     pendingDomSummary: domSummary,
+    domSummaryCapturedAt: job.domSummaryCapturedAt || Date.now(),
+    domApiRetries: job.domApiRetries || 0,
     ...(gameId ? { lichessGameId: gameId, lichessUrl: `https://lichess.org/${gameId}` } : {}),
     status: 'analyzing',
     statusMessage: 'Fetching eval graph & move breakdown from Lichess...',
-  });
+    analysisStartedAt: job.analysisStartedAt || Date.now(),
+    nextPollAt: Date.now(),
+  };
+  await updateJob(jobId, nextDomState);
 
-  // Do one quick API export attempt so we include the eval graph & key moments if available.
-  if (gameId) {
-    const fetched = await tryFetchLichessResultOnce(gameId, job.pgn);
-    if (fetched.result) {
-      const merged = mergeDomSummaryIntoResult(fetched.result, domSummary, job);
-      await finalizeCompletedJob(jobId, merged);
-      return;
-    }
+  if (firstCapture) {
+    await runJobTick(jobId);
+  } else {
+    await scheduleNextJobWakeup();
   }
-
-  // Otherwise finalize immediately using Lichess's real DOM summary (including phase accuracy!).
-  const latestStore = await getStore();
-  const latestJob = latestStore.jobsById[jobId];
-  if (!latestJob || latestJob.status === 'completed' || latestJob.status === 'cancelled') return;
-  await finalizeCompletedJob(jobId, buildResultFromDomSummary(latestJob, domSummary, gameId));
-}
-
-function domSummaryMatchesJobPlayers(domSummary, job) {
-  if (!domSummary || !job?.players) return false;
-  const expected = [job.players.white, job.players.black]
-    .filter(Boolean)
-    .map((s) => s.trim().toLowerCase());
-  const actual = [domSummary.white?.name, domSummary.black?.name]
-    .filter(Boolean)
-    .map((s) => s.trim().toLowerCase());
-  if (expected.length === 0 || actual.length === 0) return false;
-  return expected.some((name) => name !== 'white' && name !== 'black' && actual.includes(name));
 }
 
 /**
- * Actively inspect a job's tracked Lichess tab (and fallback-scan open Lichess tabs)
- * so redirects or completed DOM summaries are never missed.
+ * Push SUBMIT_PASTE to a strictly extension-owned /paste tab (safe against load race).
  */
-async function inspectActiveJobNow(jobId = null) {
+async function tryPushPasteSubmit(jobId, tabId) {
   const store = await getStore();
-  const job = jobId
-    ? store.jobsById[jobId]
-    : Object.values(store.jobsById).find((j) => ACTIVE_STATUSES.has(j.status));
-  if (!job || !ACTIVE_STATUSES.has(job.status)) return null;
+  const job = store.jobsById[jobId];
+  const owned = store.ownedTabs[String(tabId)];
+  if (!job || !owned || owned.jobId !== jobId) return false;
+  if (job.status !== 'opening_paste') return false;
 
-  const tryInspectTab = async (tab) => {
-    if (!tab?.id) return false;
-    const url = tab.url || '';
-    const urlGameId = extractLichessGameId(url);
-    if (urlGameId && tab.id === job.tabId) {
-      await handleLichessGameDetected(job.jobId, urlGameId, `https://lichess.org/${urlGameId}`);
+  const transitioned = await updateJob(jobId, {
+    status: 'submitting',
+    submitDispatchedAt: Date.now(),
+    statusMessage: 'Filling PGN on lichess.org/paste...',
+  });
+  if (!transitioned || transitioned.status !== 'submitting') return false;
+
+  try {
+    await chrome.tabs.sendMessage(tabId, {
+      type: 'SUBMIT_PASTE',
+      jobId,
+      pgn: transitioned.pgn,
+      allowAnonymous: Boolean(transitioned.allowAnonymous),
+    });
+    return true;
+  } catch {
+    // Content script isn't ready yet; revert to opening_paste so pull/next load succeeds.
+    await withStoreLock(async () => {
+      const s = await getStore();
+      const j = s.jobsById[jobId];
+      if (j && j.status === 'submitting') {
+        await setStore({
+          jobsById: {
+            ...s.jobsById,
+            [jobId]: { ...j, status: 'opening_paste', updatedAt: Date.now() },
+          },
+        });
+      }
+    });
+    return false;
+  }
+}
+
+/**
+ * Strictly inspect ONLY the tab owned by this job (never scans pre-existing user Lichess tabs).
+ */
+async function inspectOwnedTabNow(jobId) {
+  const store = await getStore();
+  const job = store.jobsById[jobId];
+  if (!job || (!ACTIVE_STATUSES.has(job.status) && !USER_ACTION_STATUSES.has(job.status))) {
+    return false;
+  }
+  if (job.tabId == null) return false;
+
+  const ownedEntry = store.ownedTabs[String(job.tabId)];
+  if (!ownedEntry || ownedEntry.jobId !== jobId) {
+    return false;
+  }
+
+  let tab;
+  try {
+    tab = await chrome.tabs.get(job.tabId);
+  } catch {
+    // Owned tab is gone — clean up mapping only (keep polling if gameId already exists).
+    await releaseOwnedTab(jobId, 'cancelled'); // will return false for non-cancelled, just cleans stale map
+    return false;
+  }
+
+  const url = tab.url || '';
+  const urlInfo = classifyLichessTabUrl(url);
+
+  if (urlInfo.kind === 'network_error') {
+    await failJob(
+      jobId,
+      'Network error loading Lichess. Check your internet connection and retry.'
+    );
+    return true;
+  }
+
+  if (urlInfo.kind === 'login') {
+    await handleNeedsUserAction(
+      jobId,
+      'needs_login',
+      'Sign in to Lichess (free) to enable server computer analysis, or import anyway for local browser Stockfish.',
+      'Lichess sign-in needed'
+    );
+    return true;
+  }
+
+  if (urlInfo.kind === 'challenge') {
+    await handleNeedsUserAction(
+      jobId,
+      'challenge',
+      'Lichess requires verification. Click here or open the Lichess tab to complete it.',
+      'Lichess verification needed'
+    );
+    return true;
+  }
+
+  if (urlInfo.kind === 'game' && urlInfo.gameId) {
+    await handleLichessGameDetected(jobId, urlInfo.gameId, `https://lichess.org/${urlInfo.gameId}`);
+  }
+
+  if (urlInfo.kind === 'paste' && job.status === 'opening_paste' && tab.status === 'complete') {
+    await tryPushPasteSubmit(jobId, tab.id);
+    return true;
+  }
+
+  if (urlInfo.kind === 'unexpected' && job.status === 'waiting_redirect' && tab.status === 'complete') {
+    const now = Date.now();
+    if (!job.unexpectedSeenAt) {
+      await updateJob(jobId, { unexpectedSeenAt: now });
+    } else if (now - job.unexpectedSeenAt >= 4000) {
+      await failJob(
+        jobId,
+        `Unexpected redirect from Lichess (${url}). Open the Lichess tab to inspect or retry.`,
+        { closeOwnedPreRedirect: false }
+      );
+      return true;
     }
+  }
+
+  // Ask content script on our owned tab for canonical URL / DOM summary / request state.
+  if (ACTIVE_STATUSES.has(job.status)) {
     try {
       const domRes = await chrome.tabs.sendMessage(tab.id, {
         type: 'CHECK_ANALYSIS_DOM',
-        jobId: job.jobId,
-        lichessGameId: urlGameId || job.lichessGameId || null,
+        jobId,
+        lichessGameId: urlInfo.gameId || job.lichessGameId || null,
       });
       if (!domRes?.ok) return false;
+
+      if (domRes.challenge) {
+        await handleNeedsUserAction(
+          jobId,
+          'challenge',
+          'Lichess requires verification. Click here or open the Lichess tab to complete it.',
+          'Lichess verification needed'
+        );
+        return true;
+      }
+
       const detectedId =
         domRes.lichessGameId ||
         extractLichessGameId(domRes.url) ||
         extractLichessGameId(domRes.canonicalUrl) ||
-        urlGameId;
+        urlInfo.gameId;
 
-      const isTrackedTab = tab.id === job.tabId;
-      const matchesPlayers = domRes.summary ? domSummaryMatchesJobPlayers(domRes.summary, job) : false;
-
-      if (detectedId && (isTrackedTab || matchesPlayers || (job.lichessGameId && detectedId === job.lichessGameId))) {
-        if (!isTrackedTab) {
-          const curStore = await getStore();
-          await setStore({
-            tabToJobId: { ...curStore.tabToJobId, [String(tab.id)]: job.jobId },
-          });
-          await updateJob(job.jobId, { tabId: tab.id });
-        }
-        await handleLichessGameDetected(job.jobId, detectedId, `https://lichess.org/${detectedId}`);
+      if (detectedId) {
+        await handleLichessGameDetected(jobId, detectedId, `https://lichess.org/${detectedId}`);
       }
 
-      if (domRes.summary && (isTrackedTab || matchesPlayers || (job.lichessGameId && detectedId === job.lichessGameId))) {
-        await handleDomSummary(job.jobId, domRes.summary, detectedId, domRes.url);
+      if (domRes.summary) {
+        await handleDomSummary(jobId, domRes.summary, detectedId, domRes.url);
         return true;
       }
 
-      if (isTrackedTab && detectedId) {
+      if (domRes.requestState === 'needs_login') {
+        await handleNeedsUserAction(
+          jobId,
+          'needs_login',
+          'Sign in to Lichess to run server computer analysis.',
+          'Lichess sign-in needed'
+        );
         return true;
       }
-    } catch {
-      // Content script not ready in that tab.
-    }
-    return false;
-  };
 
-  // 1. Check the tracked tab first.
-  if (job.tabId != null) {
-    try {
-      const trackedTab = await chrome.tabs.get(job.tabId);
-      if (await tryInspectTab(trackedTab)) return true;
+      return Boolean(detectedId);
     } catch {
-      // Tab may have been closed or replaced.
+      // Content script might still be loading/navigating.
     }
-  }
-
-  // 2. Fallback: scan open Lichess tabs in case the game opened in another tab.
-  try {
-    const lichessTabs = await chrome.tabs.query({ url: 'https://lichess.org/*' });
-    for (const tab of lichessTabs) {
-      if (tab.id === job.tabId) continue;
-      if (await tryInspectTab(tab)) return true;
-    }
-  } catch {
-    // Ignore tab query errors.
   }
 
   return false;
 }
 
 /**
- * Poll tab URL briefly after submitting lichess.org/paste so redirect detection never hangs.
+ * Execute one persisted, idempotent tick for an active job (safe across MV3 SW restarts).
  */
-async function watchForPasteRedirect(jobId, tabId) {
-  if (!jobId || activeRedirectWatchers.has(jobId)) return;
-  const token = Symbol('redirect');
-  activeRedirectWatchers.set(jobId, token);
+async function runJobTick(jobId) {
+  if (!jobId || inFlightTicks.has(jobId)) return;
+  inFlightTicks.add(jobId);
 
   try {
-    for (let i = 0; i < 30; i += 1) {
-      if (activeRedirectWatchers.get(jobId) !== token) break;
-      await sleep(1200);
-      const store = await getStore();
-      const job = store.jobsById[jobId];
-      if (!job || job.status !== 'waiting_redirect') break;
+    const store = await getStore();
+    const job = store.jobsById[jobId];
+    if (!job || !ACTIVE_STATUSES.has(job.status)) return;
 
-      const resolved = await inspectActiveJobNow(jobId);
-      if (resolved) break;
+    const now = Date.now();
+    const timeout = isJobTimedOut(job, now);
+    if (timeout?.timedOut) {
+      if (job.pendingDomSummary) {
+        await finalizeCompletedJob(jobId, buildResultFromDomSummary(job, job.pendingDomSummary));
+        return;
+      }
+      await failJob(jobId, timeout.message, { closeOwnedPreRedirect: !job.lichessGameId });
+      return;
+    }
 
-      const elapsed = Math.round((Date.now() - (job.submittedAt || job.createdAt)) / 1000);
-      if (elapsed >= 8 && tabId != null) {
+    // Paste / redirect stages: inspect owned tab only.
+    if (job.status === 'opening_paste' || job.status === 'submitting' || job.status === 'waiting_redirect') {
+      await inspectOwnedTabNow(jobId);
+      const latest = (await getStore()).jobsById[jobId];
+      if (latest && latest.status !== 'analyzing' && ACTIVE_STATUSES.has(latest.status)) {
+        const elapsed = Math.round((Date.now() - (latest.submittedAt || latest.createdAt)) / 1000);
         await updateJob(jobId, {
-          statusMessage: `Waiting for Lichess to import & analyze... (${elapsed}s)`,
+          nextPollAt: Date.now() + TIMING.FAST_WATCH_DELAY_MS,
+          ...(latest.status === 'waiting_redirect' && elapsed >= 6
+            ? { statusMessage: `Waiting for Lichess to import & analyze... (${elapsed}s)` }
+            : {}),
         });
       }
+      return;
+    }
+
+    // Analyzing stage: one lightweight Lichess API call per tick.
+    if (job.status === 'analyzing' && job.lichessGameId) {
+      const attempt = (job.pollAttempts || 0) + 1;
+      const forceStrategy = job.pendingDomSummary
+        ? (['api', 'ids', 'pgn'][(job.domApiRetries || 0) % 3])
+        : null;
+
+      const fetched = await fetchLichessAnalysisTick(job.lichessGameId, job.pgn, attempt, forceStrategy);
+      if (fetched.result) {
+        const enriched = job.pendingDomSummary
+          ? mergeDomSummaryIntoResult(fetched.result, job.pendingDomSummary, job)
+          : fetched.result;
+        await finalizeCompletedJob(jobId, enriched);
+        return;
+      }
+
+      const freshStore = await getStore();
+      const freshJob = freshStore.jobsById[jobId];
+      if (!freshJob || freshJob.status !== 'analyzing') return;
+
+      // If we already captured DOM summary, retry API briefly so we preserve eval graph & key moments,
+      // then finalize cleanly with DOM summary (including Opening/Middlegame/Endgame accuracy!).
+      if (freshJob.pendingDomSummary) {
+        const nextRetries = (freshJob.domApiRetries || 0) + 1;
+        const updated = { ...freshJob, domApiRetries: nextRetries };
+        if (shouldFinalizeWithDomFallback(updated, Date.now())) {
+          await finalizeCompletedJob(jobId, buildResultFromDomSummary(updated, updated.pendingDomSummary));
+          return;
+        }
+        await updateJob(jobId, {
+          pollAttempts: attempt,
+          domApiRetries: nextRetries,
+          nextPollAt: Date.now() + getPollDelayMs(attempt, { rateLimited: fetched.rateLimited, hasDomSummary: true }),
+          statusMessage: fetched.rateLimited
+            ? 'Rate limited by Lichess — finalizing shortly...'
+            : 'Fetching eval graph & move breakdown from Lichess...',
+        });
+        return;
+      }
+
+      // Check owned tab DOM (only if we haven't captured DOM summary yet and API returned nothing).
+      if (freshJob.tabId != null && attempt >= 1) {
+        await inspectOwnedTabNow(jobId);
+        const afterDom = (await getStore()).jobsById[jobId];
+        if (!afterDom || afterDom.status !== 'analyzing' || afterDom.pendingDomSummary) {
+          return;
+        }
+      }
+
+      const elapsedSec = Math.round((Date.now() - (freshJob.analysisStartedAt || freshJob.createdAt)) / 1000);
+      await updateJob(jobId, {
+        pollAttempts: attempt,
+        nextPollAt: Date.now() + getPollDelayMs(attempt, { rateLimited: fetched.rateLimited }),
+        statusMessage: fetched.rateLimited
+          ? 'Rate limited by Lichess — backing off...'
+          : `Lichess Stockfish analyzing... (${elapsedSec}s)`,
+      });
     }
   } finally {
-    if (activeRedirectWatchers.get(jobId) === token) {
-      activeRedirectWatchers.delete(jobId);
-    }
+    inFlightTicks.delete(jobId);
+    await scheduleNextJobWakeup();
   }
 }
 
 /**
- * Create a new Lichess paste/import analysis job and open https://lichess.org/paste.
+ * Keep both a responsive in-memory timer and a persistent MV3 chrome.alarms backup
+ * while active jobs exist. Clears both immediately when idle.
+ */
+async function scheduleNextJobWakeup() {
+  if (wakeupTimer) {
+    clearTimeout(wakeupTimer);
+    wakeupTimer = null;
+  }
+
+  const store = await getStore();
+  const activeJobs = Object.values(store.jobsById).filter((j) => ACTIVE_STATUSES.has(j.status));
+
+  if (activeJobs.length === 0) {
+    if (chrome.alarms?.clear) {
+      chrome.alarms.clear(JOB_ALARM_NAME).catch(() => {});
+    }
+    return;
+  }
+
+  // Ensure persistent backup alarm survives MV3 service worker suspension.
+  if (chrome.alarms?.create) {
+    chrome.alarms.create(JOB_ALARM_NAME, { delayInMinutes: TIMING.ALARM_MIN_MINUTES });
+  }
+
+  // Find earliest due job for snappy updates while SW is awake.
+  const now = Date.now();
+  let earliest = Infinity;
+  for (const j of activeJobs) {
+    const due = j.nextPollAt || now;
+    if (due < earliest) earliest = due;
+  }
+  const delay = Math.max(250, Math.min(10_000, earliest - now));
+  wakeupTimer = setTimeout(() => {
+    wakeupTimer = null;
+    reconcileActiveJobs().catch(() => {});
+  }, delay);
+}
+
+/**
+ * Reconcile persisted active jobs & stale owned-tab records (called on SW startup, alarm, timer).
+ */
+async function reconcileActiveJobs() {
+  if (reconciling) return;
+  reconciling = true;
+  try {
+    const store = await getStore();
+    const now = Date.now();
+
+    // Clean up stale ownedTabs entries for dead/terminal jobs (never closes user tabs).
+    const staleTabIds = [];
+    for (const [tabIdStr, entry] of Object.entries(store.ownedTabs)) {
+      const job = store.jobsById[entry?.jobId];
+      const isDead =
+        !job ||
+        ((job.status === 'completed' || job.status === 'cancelled') &&
+          now - (job.updatedAt || entry.createdAt || now) > TIMING.STALE_OWNED_TAB_MS);
+      if (isDead) staleTabIds.push(tabIdStr);
+    }
+    if (staleTabIds.length > 0) {
+      await withStoreLock(async () => {
+        const s = await getStore();
+        const nextOwned = { ...s.ownedTabs };
+        const nextMap = { ...s.tabToJobId };
+        for (const id of staleTabIds) {
+          delete nextOwned[id];
+          delete nextMap[id];
+        }
+        await setStore({ ownedTabs: nextOwned, tabToJobId: nextMap });
+      });
+    }
+
+    // Run ticks for any active jobs that are due.
+    const activeJobs = Object.values((await getStore()).jobsById).filter((j) =>
+      ACTIVE_STATUSES.has(j.status)
+    );
+    const dueJobs = activeJobs.filter((j) => !j.nextPollAt || j.nextPollAt <= now);
+
+    for (const job of dueJobs) {
+      await runJobTick(job.jobId);
+    }
+  } finally {
+    reconciling = false;
+    await scheduleNextJobWakeup();
+  }
+}
+
+/**
+ * Create a new Lichess paste/import analysis job and open https://lichess.org/paste silently in background.
  */
 async function startAnalysisJob(payload, senderTab = null) {
-  const store = await getStore();
   const validated = validatePgn(payload.pgn, 2);
   if (!validated.ok) {
     return { ok: false, error: validated.reason };
@@ -849,202 +1236,547 @@ async function startAnalysisJob(payload, senderTab = null) {
   const sourceGameId = payload.sourceGameId || parsedFromUrl?.gameId || null;
   const dedupeKey = sourceGameId ? `chesscom:${sourceGameId}` : `pgn:${pgnHash}`;
 
-  // Return cached analysis unless force=true.
-  if (!payload.force && store.analyzedByKey[dedupeKey]) {
-    const cached = store.analyzedByKey[dedupeKey];
-    const cachedJob = {
-      jobId: cached.jobId || crypto.randomUUID(),
-      dedupeKey,
-      sourceGameId: cached.sourceGameId || sourceGameId,
-      sourceUrl: cached.sourceUrl || payload.sourceUrl || null,
-      sourceTabId: senderTab?.id ?? null,
-      players: {
-        white: cached.result.players.white.name,
-        black: cached.result.players.black.name,
-        whiteElo: cached.result.players.white.rating,
-        blackElo: cached.result.players.black.rating,
-      },
-      userColor: payload.userColor || cached.userColor || null,
-      status: 'completed',
-      statusMessage: 'Loaded cached Lichess analysis',
-      createdAt: cached.completedAt || Date.now(),
-      updatedAt: Date.now(),
-      tabId: null,
-      lichessGameId: cached.lichessGameId,
-      lichessUrl: cached.lichessUrl,
-      error: null,
-      result: cached.result,
-      fromCache: true,
-    };
-    const nextJobs = pruneJobs({ ...store.jobsById, [cachedJob.jobId]: cachedJob }, cachedJob.jobId);
-    await setStore({ jobsById: nextJobs, latestJobId: cachedJob.jobId });
-    updateBadgeForJob(cachedJob);
-    await broadcastJobUpdate(cachedJob);
-    return { ok: true, cached: true, job: sanitizeJobForClient(cachedJob) };
-  }
+  const preflight = await withStoreLock(async () => {
+    const store = await getStore();
 
-  // Return active job if already running for this exact game.
-  if (!payload.force) {
-    const existingActive = Object.values(store.jobsById).find(
-      (j) => j.dedupeKey === dedupeKey && ACTIVE_STATUSES.has(j.status)
-    );
-    if (existingActive) {
-      return { ok: true, existing: true, job: sanitizeJobForClient(existingActive) };
+    // Return cached analysis unless force=true.
+    if (!payload.force && store.analyzedByKey[dedupeKey]) {
+      const cached = store.analyzedByKey[dedupeKey];
+      const cachedJob = {
+        jobId: cached.jobId || crypto.randomUUID(),
+        dedupeKey,
+        sourceGameId: cached.sourceGameId || sourceGameId,
+        sourceUrl: cached.sourceUrl || payload.sourceUrl || null,
+        sourceTabId: senderTab?.id ?? null,
+        players: {
+          white: cached.result.players.white.name,
+          black: cached.result.players.black.name,
+          whiteElo: cached.result.players.white.rating,
+          blackElo: cached.result.players.black.rating,
+        },
+        userColor: payload.userColor || cached.userColor || null,
+        status: 'completed',
+        statusMessage: 'Loaded cached Lichess analysis',
+        createdAt: cached.completedAt || Date.now(),
+        updatedAt: Date.now(),
+        tabId: null,
+        tabOwnedByExtension: false,
+        lichessGameId: cached.lichessGameId,
+        lichessUrl: cached.lichessUrl,
+        error: null,
+        result: cached.result,
+        fromCache: true,
+      };
+      const nextJobs = pruneJobs({ ...store.jobsById, [cachedJob.jobId]: cachedJob }, cachedJob.jobId);
+      await setStore({ jobsById: nextJobs, latestJobId: cachedJob.jobId });
+      return { kind: 'cached', job: cachedJob };
     }
+
+    // Return active job if already running for this exact game.
+    if (!payload.force) {
+      const existingActive = Object.values(store.jobsById).find(
+        (j) => j.dedupeKey === dedupeKey && ACTIVE_STATUSES.has(j.status)
+      );
+      if (existingActive) {
+        return { kind: 'existing', job: existingActive };
+      }
+    }
+
+    // Collect superseded jobs for this same game so we can safely close their unvisited owned tabs.
+    const supersededJobIds = [];
+    const nextJobsMap = { ...store.jobsById };
+    if (payload.force) {
+      for (const [id, existing] of Object.entries(nextJobsMap)) {
+        if (existing.dedupeKey === dedupeKey && existing.tabId != null && existing.status !== 'completed') {
+          if (ACTIVE_STATUSES.has(existing.status) || USER_ACTION_STATUSES.has(existing.status)) {
+            nextJobsMap[id] = {
+              ...existing,
+              status: 'cancelled',
+              statusMessage: 'Superseded by retry',
+              updatedAt: Date.now(),
+            };
+          }
+          supersededJobIds.push(id);
+        }
+      }
+    }
+
+    const headers = validated.headers;
+    const whiteName = payload.players?.white || headers.White || 'White';
+    const blackName = payload.players?.black || headers.Black || 'Black';
+    const userColor =
+      payload.userColor ||
+      detectUserColor(whiteName, blackName, store.settings.chessComUsername);
+
+    const jobId = crypto.randomUUID();
+    const shouldFocus =
+      typeof payload.openFocus === 'boolean'
+        ? payload.openFocus
+        : !store.settings.openInBackground;
+
+    const now = Date.now();
+    const job = {
+      jobId,
+      dedupeKey,
+      sourceGameId,
+      sourceUrl:
+        payload.sourceUrl ||
+        (sourceGameId ? buildChessComGameUrl(sourceGameId, parsedFromUrl?.gameType || 'live') : null),
+      sourceTabId: senderTab?.id ?? payload.sourceTabId ?? null,
+      pgn: validated.pgn,
+      pgnHash,
+      players: {
+        white: whiteName,
+        black: blackName,
+        whiteElo: payload.players?.whiteElo ?? (headers.WhiteElo ? Number(headers.WhiteElo) || null : null),
+        blackElo: payload.players?.blackElo ?? (headers.BlackElo ? Number(headers.BlackElo) || null : null),
+      },
+      userColor,
+      status: 'opening_paste',
+      statusMessage: 'Opening lichess.org/paste in background...',
+      createdAt: now,
+      updatedAt: now,
+      submittedAt: null,
+      analysisStartedAt: null,
+      nextPollAt: now + TIMING.FAST_WATCH_DELAY_MS,
+      pollAttempts: 0,
+      domApiRetries: 0,
+      domSummaryCapturedAt: null,
+      pendingDomSummary: null,
+      unexpectedSeenAt: null,
+      notifiedStatus: null,
+      tabId: null,
+      tabOwnedByExtension: false,
+      lichessGameId: null,
+      lichessUrl: null,
+      error: null,
+      result: null,
+      allowAnonymous: Boolean(payload.allowAnonymous),
+      fromCache: false,
+    };
+
+    const pruned = pruneJobs({ ...nextJobsMap, [jobId]: job }, jobId);
+    await setStore({
+      jobsById: pruned,
+      latestJobId: jobId,
+    });
+    return { kind: 'created', job, shouldFocus, supersededJobIds };
+  });
+
+  if (preflight.kind === 'cached') {
+    updateBadgeForJob(preflight.job);
+    await broadcastJobUpdate(preflight.job);
+    return { ok: true, cached: true, job: sanitizeJobForClient(preflight.job) };
   }
 
-  const headers = validated.headers;
-  const whiteName = payload.players?.white || headers.White || 'White';
-  const blackName = payload.players?.black || headers.Black || 'Black';
-  const userColor =
-    payload.userColor ||
-    detectUserColor(whiteName, blackName, store.settings.chessComUsername);
+  if (preflight.kind === 'existing') {
+    return { ok: true, existing: true, job: sanitizeJobForClient(preflight.job) };
+  }
 
-  const jobId = crypto.randomUUID();
-  const shouldFocus =
-    typeof payload.openFocus === 'boolean'
-      ? payload.openFocus
-      : !store.settings.openInBackground;
+  const { job, shouldFocus, supersededJobIds } = preflight;
 
-  const job = {
-    jobId,
-    dedupeKey,
-    sourceGameId,
-    sourceUrl:
-      payload.sourceUrl ||
-      (sourceGameId ? buildChessComGameUrl(sourceGameId, parsedFromUrl?.gameType || 'live') : null),
-    sourceTabId: senderTab?.id ?? payload.sourceTabId ?? null,
-    pgn: validated.pgn,
-    pgnHash,
-    players: {
-      white: whiteName,
-      black: blackName,
-      whiteElo: payload.players?.whiteElo ?? (headers.WhiteElo ? Number(headers.WhiteElo) || null : null),
-      blackElo: payload.players?.blackElo ?? (headers.BlackElo ? Number(headers.BlackElo) || null : null),
-    },
-    userColor,
-    status: 'opening_paste',
-    statusMessage: 'Opening lichess.org/paste...',
-    createdAt: Date.now(),
-    updatedAt: Date.now(),
-    analysisStartedAt: null,
-    tabId: null,
-    lichessGameId: null,
-    lichessUrl: null,
-    error: null,
-    result: null,
-    allowAnonymous: Boolean(payload.allowAnonymous),
-    fromCache: false,
-  };
-
-  const nextJobs = pruneJobs({ ...store.jobsById, [jobId]: job }, jobId);
-  await setStore({
-    jobsById: nextJobs,
-    latestJobId: jobId,
-  });
+  // Safely clean up any superseded unvisited owned tabs from previous failed/retried attempts.
+  for (const oldId of supersededJobIds) {
+    clearJobNotification(oldId);
+    await releaseOwnedTab(oldId, 'superseded');
+  }
 
   updateBadgeForJob(job);
   await broadcastJobUpdate(job);
 
   try {
-    const tab = await chrome.tabs.create({
+    const createOpts = {
       url: 'https://lichess.org/paste',
-      active: shouldFocus,
+      active: Boolean(shouldFocus),
+    };
+    if (senderTab?.windowId != null) {
+      createOpts.windowId = senderTab.windowId;
+    }
+
+    let tab;
+    try {
+      tab = await chrome.tabs.create(createOpts);
+    } catch {
+      // Fallback if originating window was closed.
+      delete createOpts.windowId;
+      tab = await chrome.tabs.create(createOpts);
+    }
+
+    // Prevent Chrome Memory Saver from discarding this hidden background tab mid-import.
+    chrome.tabs.update(tab.id, { autoDiscardable: false }).catch(() => {});
+
+    const updated = await withStoreLock(async () => {
+      const store = await getStore();
+      const existing = store.jobsById[job.jobId];
+      if (!existing) return null;
+      const nextOwned = {
+        ...store.ownedTabs,
+        [String(tab.id)]: {
+          jobId: job.jobId,
+          createdAt: Date.now(),
+          userVisited: Boolean(shouldFocus),
+        },
+      };
+      const nextMap = { ...store.tabToJobId, [String(tab.id)]: job.jobId };
+      const nextJob = {
+        ...existing,
+        tabId: tab.id,
+        tabOwnedByExtension: true,
+        statusMessage: 'Submitting PGN to lichess.org/paste...',
+        updatedAt: Date.now(),
+        nextPollAt: Date.now() + TIMING.FAST_WATCH_DELAY_MS,
+      };
+      await setStore({
+        ownedTabs: nextOwned,
+        tabToJobId: nextMap,
+        jobsById: pruneJobs({ ...store.jobsById, [job.jobId]: nextJob }, job.jobId),
+        latestJobId: job.jobId,
+      });
+      return nextJob;
     });
-    const latestStore = await getStore();
-    const nextTabMap = { ...latestStore.tabToJobId, [String(tab.id)]: jobId };
-    await setStore({ tabToJobId: nextTabMap });
-    const updated = await updateJob(jobId, {
-      tabId: tab.id,
-      statusMessage: 'Submitting PGN to lichess.org/paste...',
-    });
-    return { ok: true, job: sanitizeJobForClient(updated) };
+
+    if (updated) {
+      updateBadgeForJob(updated);
+      await broadcastJobUpdate(updated);
+      // If tab finished loading immediately before mapping settled, push SUBMIT_PASTE now.
+      if (tab.status === 'complete') {
+        tryPushPasteSubmit(job.jobId, tab.id).catch(() => {});
+      }
+    }
+
+    await scheduleNextJobWakeup();
+    return { ok: true, job: sanitizeJobForClient(updated || job) };
   } catch (err) {
-    const failed = await updateJob(jobId, {
-      status: 'error',
-      error: `Failed to open lichess.org/paste: ${err.message || err}`,
-      statusMessage: 'Failed to open Lichess',
-    });
-    return { ok: false, error: failed.error, job: sanitizeJobForClient(failed) };
+    const failed = await failJob(
+      job.jobId,
+      `Failed to open lichess.org/paste: ${err.message || err}`,
+      { closeOwnedPreRedirect: false }
+    );
+    return { ok: false, error: failed?.error || String(err), job: sanitizeJobForClient(failed) };
   }
 }
 
 async function handleLichessGameDetected(jobId, lichessGameId, lichessUrl) {
-  const store = await getStore();
-  const job = store.jobsById[jobId];
-  if (!job || job.status === 'cancelled' || job.status === 'completed') return;
-
   const cleanUrl = lichessUrl || `https://lichess.org/${lichessGameId}`;
 
-  // If the user explicitly chose anonymous import (local Stockfish board), stop here cleanly.
-  if (job.allowAnonymous) {
-    await updateJob(jobId, {
+  const outcome = await withStoreLock(async () => {
+    const store = await getStore();
+    const job = store.jobsById[jobId];
+    if (!job || job.status === 'cancelled' || job.status === 'completed' || job.status === 'completed_local') {
+      return null;
+    }
+
+    // If the user explicitly chose anonymous import (local Stockfish board), stop here cleanly.
+    if (job.allowAnonymous) {
+      const next = {
+        ...job,
+        lichessGameId,
+        lichessUrl: cleanUrl,
+        status: 'completed_local',
+        statusMessage: 'Imported to Lichess — turn on local Stockfish on the Lichess tab.',
+        error: null,
+        nextPollAt: null,
+        updatedAt: Date.now(),
+      };
+      await setStore({
+        jobsById: pruneJobs({ ...store.jobsById, [jobId]: next }, jobId),
+        latestJobId: jobId,
+      });
+      return { kind: 'local', job: next };
+    }
+
+    if (!canTransitionJobStatus(job.status, 'analyzing')) {
+      return null;
+    }
+
+    const alreadyAnalyzingSame =
+      job.lichessGameId === lichessGameId && job.status === 'analyzing';
+    if (alreadyAnalyzingSame) {
+      return { kind: 'unchanged', job };
+    }
+
+    const now = Date.now();
+    const next = {
+      ...job,
       lichessGameId,
       lichessUrl: cleanUrl,
-      status: 'completed_local',
-      statusMessage: 'Imported to Lichess — turn on local Stockfish on the Lichess tab.',
+      status: 'analyzing',
+      statusMessage: 'Lichess Stockfish analyzing in background...',
+      analysisStartedAt: job.analysisStartedAt || now,
+      nextPollAt: now + TIMING.INITIAL_POLL_DELAY_MS,
+      unexpectedSeenAt: null,
       error: null,
+      updatedAt: now,
+    };
+    await setStore({
+      jobsById: pruneJobs({ ...store.jobsById, [jobId]: next }, jobId),
+      latestJobId: jobId,
     });
+    return { kind: 'analyzing', job: next };
+  });
+
+  if (!outcome || outcome.kind === 'unchanged') return;
+
+  clearJobNotification(jobId);
+  updateBadgeForJob(outcome.job);
+  await broadcastJobUpdate(outcome.job);
+
+  if (outcome.kind === 'local') {
+    await releaseOwnedTab(jobId, 'completed_local');
+  }
+  await scheduleNextJobWakeup();
+}
+
+// Track child tabs spawned directly by an unvisited extension-owned tab (e.g. target="_blank").
+chrome.tabs.onCreated.addListener(async (newTab) => {
+  if (newTab?.id == null || newTab.openerTabId == null) return;
+  await withStoreLock(async () => {
+    const store = await getStore();
+    const parentOwned = store.ownedTabs[String(newTab.openerTabId)];
+    if (!parentOwned || parentOwned.userVisited) return;
+    const job = store.jobsById[parentOwned.jobId];
+    if (!job || !ACTIVE_STATUSES.has(job.status)) return;
+
+    const nextOwned = {
+      ...store.ownedTabs,
+      [String(newTab.id)]: {
+        jobId: job.jobId,
+        createdAt: Date.now(),
+        userVisited: false,
+      },
+    };
+    const nextMap = { ...store.tabToJobId, [String(newTab.id)]: job.jobId };
+    await setStore({
+      ownedTabs: nextOwned,
+      tabToJobId: nextMap,
+      jobsById: {
+        ...store.jobsById,
+        [job.jobId]: {
+          ...job,
+          tabId: newTab.id,
+          tabOwnedByExtension: true,
+          updatedAt: Date.now(),
+        },
+      },
+    });
+  });
+});
+
+// Mark an owned tab as user-visited if the user switches to it, so auto-close never yanks it away.
+chrome.tabs.onActivated.addListener(async ({ tabId }) => {
+  if (tabId == null) return;
+  await withStoreLock(async () => {
+    const store = await getStore();
+    const entry = store.ownedTabs[String(tabId)];
+    if (!entry || entry.userVisited) return;
+    await setStore({
+      ownedTabs: {
+        ...store.ownedTabs,
+        [String(tabId)]: { ...entry, userVisited: true },
+      },
+    });
+  });
+});
+
+// Track redirects, /paste load completion, login/challenge pages, and network errors on OWNED tabs only.
+chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
+  const url = changeInfo.url || tab?.url;
+  if (!url) return;
+
+  const store = await getStore();
+  const ownedEntry = store.ownedTabs[String(tabId)];
+  if (!ownedEntry) return; // Strictly ignore pre-existing / user-opened tabs!
+
+  const jobId = ownedEntry.jobId;
+  const job = store.jobsById[jobId];
+  if (!job || (!ACTIVE_STATUSES.has(job.status) && !USER_ACTION_STATUSES.has(job.status))) {
     return;
   }
 
-  const alreadyAnalyzingSame =
-    job.lichessGameId === lichessGameId && job.status === 'analyzing';
+  const info = classifyLichessTabUrl(url);
 
-  await updateJob(jobId, {
-    lichessGameId,
-    lichessUrl: cleanUrl,
-    status: 'analyzing',
-    statusMessage: 'Lichess Stockfish analyzing...',
-    analysisStartedAt: job.analysisStartedAt || Date.now(),
-    error: null,
-  });
-
-  if (!alreadyAnalyzingSame || !activePolls.has(jobId)) {
-    pollLichessAnalysis(jobId);
+  if (info.kind === 'game' && info.gameId) {
+    await handleLichessGameDetected(jobId, info.gameId, `https://lichess.org/${info.gameId}`);
+    return;
   }
-}
 
-// Track tab redirects to https://lichess.org/{gameId} immediately (on URL change or load complete).
-chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
-  const url = changeInfo.url || (changeInfo.status === 'complete' ? tab?.url : null);
-  if (!url || !url.includes('lichess.org/')) return;
-  const gameId = extractLichessGameId(url);
-  if (!gameId) return;
+  if (info.kind === 'paste' && changeInfo.status === 'complete' && job.status === 'opening_paste') {
+    await tryPushPasteSubmit(jobId, tabId);
+    return;
+  }
 
-  const store = await getStore();
-  const jobId = store.tabToJobId[String(tabId)];
-  if (!jobId) return;
-  const job = store.jobsById[jobId];
-  if (!job || !ACTIVE_STATUSES.has(job.status)) return;
+  if (info.kind === 'network_error') {
+    await failJob(
+      jobId,
+      'Network error loading Lichess. Check your internet connection and retry.'
+    );
+    return;
+  }
 
-  activeRedirectWatchers.delete(jobId);
-  await handleLichessGameDetected(jobId, gameId, `https://lichess.org/${gameId}`);
+  if (info.kind === 'login' && ACTIVE_STATUSES.has(job.status)) {
+    await handleNeedsUserAction(
+      jobId,
+      'needs_login',
+      'Sign in to Lichess (free) to enable server computer analysis, or import anyway for local browser Stockfish.',
+      'Lichess sign-in needed'
+    );
+    return;
+  }
+
+  if (info.kind === 'challenge' && ACTIVE_STATUSES.has(job.status)) {
+    await handleNeedsUserAction(
+      jobId,
+      'challenge',
+      'Lichess requires verification. Click here or open the Lichess tab to complete it.',
+      'Lichess verification needed'
+    );
+    return;
+  }
+
+  if (info.kind === 'unexpected' && job.status === 'waiting_redirect' && changeInfo.status === 'complete') {
+    if (!job.unexpectedSeenAt) {
+      await updateJob(jobId, { unexpectedSeenAt: Date.now() });
+      await scheduleNextJobWakeup();
+    }
+  }
 });
 
 chrome.tabs.onRemoved.addListener(async (tabId) => {
-  const store = await getStore();
-  const key = String(tabId);
-  const jobId = store.tabToJobId[key];
-  if (!jobId) return;
+  const closedByUs = closingTabIds.has(tabId);
 
-  const nextTabMap = { ...store.tabToJobId };
-  delete nextTabMap[key];
-  await setStore({ tabToJobId: nextTabMap });
+  const cancelledJob = await withStoreLock(async () => {
+    const store = await getStore();
+    const key = String(tabId);
+    const ownedEntry = store.ownedTabs[key];
+    const mappedJobId = store.tabToJobId[key];
+    const jobId = ownedEntry?.jobId || mappedJobId;
+    if (!jobId) return null;
 
-  const job = store.jobsById[jobId];
-  // If user closed the paste tab before redirect, cancel the job.
-  if (job && (job.status === 'opening_paste' || job.status === 'submitting' || job.status === 'waiting_redirect')) {
-    await updateJob(jobId, {
-      tabId: null,
-      status: 'cancelled',
-      statusMessage: 'Lichess tab was closed before submission finished.',
+    const nextOwned = { ...store.ownedTabs };
+    const nextMap = { ...store.tabToJobId };
+    delete nextOwned[key];
+    delete nextMap[key];
+
+    const job = store.jobsById[jobId];
+    if (!job) {
+      await setStore({ ownedTabs: nextOwned, tabToJobId: nextMap });
+      return null;
+    }
+
+    // If we closed the tab ourselves, only clean up tracking entries.
+    if (closedByUs) {
+      const nextJob = job.tabId === tabId ? { ...job, tabId: null, updatedAt: Date.now() } : job;
+      await setStore({
+        ownedTabs: nextOwned,
+        tabToJobId: nextMap,
+        jobsById: { ...store.jobsById, [jobId]: nextJob },
+      });
+      return null;
+    }
+
+    // If the user closed the paste tab before Lichess created a game ID, cancel cleanly.
+    if (job.tabId === tabId && (job.status === 'opening_paste' || job.status === 'submitting' || job.status === 'waiting_redirect')) {
+      const nextJob = {
+        ...job,
+        tabId: null,
+        status: 'cancelled',
+        statusMessage: 'Lichess tab was closed before submission finished.',
+        nextPollAt: null,
+        updatedAt: Date.now(),
+      };
+      await setStore({
+        ownedTabs: nextOwned,
+        tabToJobId: nextMap,
+        jobsById: pruneJobs({ ...store.jobsById, [jobId]: nextJob }, jobId),
+        latestJobId: jobId,
+      });
+      return nextJob;
+    }
+
+    // If the game ID was already created on Lichess servers, keep polling without a tab!
+    const nextJob = job.tabId === tabId ? { ...job, tabId: null, updatedAt: Date.now() } : job;
+    await setStore({
+      ownedTabs: nextOwned,
+      tabToJobId: nextMap,
+      jobsById: { ...store.jobsById, [jobId]: nextJob },
     });
-  } else if (job) {
-    // Keep polling if gameId was already created on Lichess servers.
-    await updateJob(jobId, { tabId: null });
+    return null;
+  });
+
+  if (cancelledJob) {
+    clearJobNotification(cancelledJob.jobId);
+    updateBadgeForJob(cancelledJob);
+    await broadcastJobUpdate(cancelledJob);
   }
+  await scheduleNextJobWakeup();
 });
+
+// Persistent MV3 alarm handler (survives service worker suspension).
+if (chrome.alarms?.onAlarm) {
+  chrome.alarms.onAlarm.addListener((alarm) => {
+    if (alarm?.name === JOB_ALARM_NAME) {
+      reconcileActiveJobs().catch(() => {});
+    }
+  });
+}
+
+// Notification click explicitly focuses the tab needing login or CAPTCHA verification.
+async function focusJobTab(jobId) {
+  const store = await getStore();
+  const job = store.jobsById[jobId];
+  if (job?.tabId != null) {
+    try {
+      const owned = store.ownedTabs[String(job.tabId)];
+      if (owned && owned.jobId === jobId) {
+        await withStoreLock(async () => {
+          const s = await getStore();
+          if (s.ownedTabs[String(job.tabId)]) {
+            await setStore({
+              ownedTabs: {
+                ...s.ownedTabs,
+                [String(job.tabId)]: { ...s.ownedTabs[String(job.tabId)], userVisited: true },
+              },
+            });
+          }
+        });
+      }
+      const tab = await chrome.tabs.update(job.tabId, { active: true });
+      if (tab?.windowId != null) {
+        await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+      }
+      return;
+    } catch {
+      // Tab may have been closed; fall through to opening URL.
+    }
+  }
+  const fallbackUrl = job?.lichessUrl || (job?.status === 'needs_login' ? 'https://lichess.org/login' : 'https://lichess.org/paste');
+  await chrome.tabs.create({ url: fallbackUrl, active: true });
+}
+
+if (chrome.notifications?.onClicked) {
+  chrome.notifications.onClicked.addListener((notificationId) => {
+    if (typeof notificationId === 'string' && notificationId.startsWith(NOTIFICATION_PREFIX)) {
+      const jobId = notificationId.slice(NOTIFICATION_PREFIX.length);
+      clearJobNotification(jobId);
+      focusJobTab(jobId).catch(() => {});
+    }
+  });
+}
+
+if (chrome.runtime.onStartup) {
+  chrome.runtime.onStartup.addListener(() => {
+    reconcileActiveJobs().catch(() => {});
+  });
+}
+
+if (chrome.runtime.onInstalled) {
+  chrome.runtime.onInstalled.addListener(() => {
+    reconcileActiveJobs().catch(() => {});
+  });
+}
+
+// Reconcile any persisted in-progress jobs whenever the MV3 service worker wakes up.
+reconcileActiveJobs().catch(() => {});
 
 // Unified runtime message router.
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
@@ -1075,12 +1807,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
         case 'GET_STATE': {
           const initialStore = await getStore();
-          const initialActive = Object.values(initialStore.jobsById).find((j) =>
+          const initialActive = Object.values(initialStore.jobsById).filter((j) =>
             ACTIVE_STATUSES.has(j.status)
-          ) || null;
-          // Auto-recover any waiting/analyzing job right when the popup opens.
-          if (initialActive) {
-            await inspectActiveJobNow(initialActive.jobId);
+          );
+          for (const j of initialActive) {
+            await inspectOwnedTabNow(j.jobId);
           }
           const store = await getStore();
           const latestJob = store.latestJobId ? store.jobsById[store.latestJobId] || null : null;
@@ -1098,13 +1829,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
 
         case 'REFRESH_JOB_TAB': {
-          const found = await inspectActiveJobNow(msg.jobId || null);
+          const targetId = msg.jobId || (await getStore()).latestJobId;
+          const found = targetId ? await inspectOwnedTabNow(targetId) : false;
+          if (targetId) {
+            await runJobTick(targetId);
+          }
           const store = await getStore();
-          const job = msg.jobId
-            ? store.jobsById[msg.jobId] || null
-            : store.latestJobId
-              ? store.jobsById[store.latestJobId] || null
-              : null;
+          const job = targetId ? store.jobsById[targetId] || null : null;
           sendResponse({
             ok: true,
             found: Boolean(found),
@@ -1193,42 +1924,63 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             return;
           }
           const store = await getStore();
-          const jobId = store.tabToJobId[String(tabId)];
-          if (!jobId) {
+          const ownedEntry = store.ownedTabs[String(tabId)];
+          if (!ownedEntry) {
+            // Strictly ignore any Lichess tab not created by this extension.
             sendResponse({ ok: true, action: 'IDLE' });
             return;
           }
+          const jobId = ownedEntry.jobId;
           const job = store.jobsById[jobId];
-          if (!job || !ACTIVE_STATUSES.has(job.status)) {
-            sendResponse({ ok: true, action: 'IDLE' });
+          if (!job || (!ACTIVE_STATUSES.has(job.status) && !USER_ACTION_STATUSES.has(job.status))) {
+            sendResponse({ ok: true, action: 'IDLE', stop: true });
             return;
           }
 
           const url = msg.url || msg.canonicalUrl || sender.tab?.url || '';
+          const urlInfo = classifyLichessTabUrl(url);
           const gameId =
-            extractLichessGameId(url) ||
+            urlInfo.gameId ||
             (msg.canonicalUrl ? extractLichessGameId(msg.canonicalUrl) : null) ||
             (sender.tab?.url ? extractLichessGameId(sender.tab.url) : null);
           if (gameId) {
-            activeRedirectWatchers.delete(jobId);
             await handleLichessGameDetected(jobId, gameId, `https://lichess.org/${gameId}`);
             sendResponse({ ok: true, action: 'MONITOR_GAME', jobId, lichessGameId: gameId });
             return;
           }
 
-          if (url.includes('lichess.org/paste') && job.status === 'opening_paste') {
-            await updateJob(jobId, {
+          if (urlInfo.kind === 'paste' && job.status === 'opening_paste') {
+            const transitioned = await updateJob(jobId, {
               status: 'submitting',
+              submitDispatchedAt: Date.now(),
               statusMessage: 'Filling PGN on lichess.org/paste...',
             });
-            sendResponse({
-              ok: true,
-              action: 'SUBMIT_PASTE',
+            if (transitioned?.status === 'submitting') {
+              sendResponse({
+                ok: true,
+                action: 'SUBMIT_PASTE',
+                jobId,
+                pgn: transitioned.pgn,
+                allowAnonymous: Boolean(transitioned.allowAnonymous),
+              });
+              return;
+            }
+          }
+
+          if (urlInfo.kind === 'login' && ACTIVE_STATUSES.has(job.status)) {
+            await handleNeedsUserAction(
               jobId,
-              pgn: job.pgn,
-              allowAnonymous: Boolean(job.allowAnonymous),
-            });
-            return;
+              'needs_login',
+              'Sign in to Lichess (free) to enable server computer analysis, or import anyway for local browser Stockfish.',
+              'Lichess sign-in needed'
+            );
+          } else if (urlInfo.kind === 'challenge' && ACTIVE_STATUSES.has(job.status)) {
+            await handleNeedsUserAction(
+              jobId,
+              'challenge',
+              'Lichess requires verification. Click here or open the Lichess tab to complete it.',
+              'Lichess verification needed'
+            );
           }
 
           sendResponse({
@@ -1243,14 +1995,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         case 'LICHESS_PASTE_SUBMITTED': {
           const store = await getStore();
           const job = store.jobsById[msg.jobId];
-          // Never regress if redirect detection already moved the job forward.
           if (job && !job.lichessGameId && (job.status === 'opening_paste' || job.status === 'submitting')) {
+            const now = Date.now();
             await updateJob(msg.jobId, {
               status: 'waiting_redirect',
-              submittedAt: Date.now(),
+              submittedAt: now,
+              nextPollAt: now + TIMING.FAST_WATCH_DELAY_MS,
               statusMessage: 'Waiting for Lichess to import & queue analysis...',
             });
-            watchForPasteRedirect(msg.jobId, job.tabId ?? sender.tab?.id ?? null);
+            await scheduleNextJobWakeup();
           }
           sendResponse({ ok: true });
           return;
@@ -1258,20 +2011,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
         case 'LICHESS_PASTE_NEEDS_USER': {
           const reason = msg.reason || 'error';
-          const status =
-            reason === 'login' ? 'needs_login' : reason === 'challenge' ? 'challenge' : 'error';
-          await updateJob(msg.jobId, {
-            status,
-            statusMessage: msg.message || 'Action needed on Lichess',
-            error: msg.message || 'Action needed on Lichess',
-          });
-          // Bring the Lichess tab into view only for CAPTCHA challenges; login gives button choice.
-          if (reason === 'challenge') {
-            const store = await getStore();
-            const job = store.jobsById[msg.jobId];
-            if (job?.tabId != null) {
-              chrome.tabs.update(job.tabId, { active: true }).catch(() => {});
-            }
+          if (reason === 'login') {
+            await handleNeedsUserAction(
+              msg.jobId,
+              'needs_login',
+              msg.message || 'Sign in to Lichess (free) to enable server computer analysis.',
+              'Lichess sign-in needed'
+            );
+          } else if (reason === 'challenge') {
+            // Do NOT forcibly switch tabs; notify clearly and keep the tab open for user verification.
+            await handleNeedsUserAction(
+              msg.jobId,
+              'challenge',
+              msg.message || 'Lichess requires verification. Click here or open the Lichess tab to complete it.',
+              'Lichess verification needed'
+            );
+          } else {
+            await failJob(msg.jobId, msg.message || 'Lichess import failed.');
           }
           sendResponse({ ok: true });
           return;
@@ -1300,26 +2056,34 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
 
         case 'LICHESS_GAME_DETECTED': {
-          if (msg.jobId && msg.lichessGameId) {
+          const senderTabId = sender.tab?.id;
+          const store = await getStore();
+          const owned = senderTabId != null ? store.ownedTabs[String(senderTabId)] : null;
+          if (owned && owned.jobId === msg.jobId && msg.lichessGameId) {
             await handleLichessGameDetected(msg.jobId, msg.lichessGameId, msg.lichessUrl);
+            sendResponse({ ok: true });
+          } else {
+            sendResponse({ ok: true, stop: true });
           }
-          sendResponse({ ok: true });
           return;
         }
 
         case 'LICHESS_REQUEST_STATUS': {
           const store = await getStore();
+          const senderTabId = sender.tab?.id;
+          const owned = senderTabId != null ? store.ownedTabs[String(senderTabId)] : null;
           const job = store.jobsById[msg.jobId];
-          if (!job || job.status === 'completed' || job.status === 'cancelled') {
-            sendResponse({ ok: true });
+          if (!owned || owned.jobId !== msg.jobId || !job || job.status === 'completed' || job.status === 'cancelled') {
+            sendResponse({ ok: true, stop: true });
             return;
           }
           if (msg.status === 'needs_login') {
-            await updateJob(msg.jobId, {
-              status: 'needs_login',
-              statusMessage: 'Sign in to Lichess to run server computer analysis (board is ready for local engine).',
-              error: 'Sign in to Lichess to run server computer analysis.',
-            });
+            await handleNeedsUserAction(
+              msg.jobId,
+              'needs_login',
+              'Sign in to Lichess to run server computer analysis (board is ready for local engine).',
+              'Lichess sign-in needed'
+            );
           } else if (msg.status === 'not_requested') {
             await updateJob(msg.jobId, {
               statusMessage: msg.message || 'Open Lichess tab and click "Request a computer analysis".',
@@ -1330,6 +2094,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
 
         case 'LICHESS_DOM_SUMMARY': {
+          const senderTabId = sender.tab?.id;
+          const store = await getStore();
+          const owned = senderTabId != null ? store.ownedTabs[String(senderTabId)] : null;
+          if (!owned || owned.jobId !== msg.jobId) {
+            sendResponse({ ok: true, stop: true });
+            return;
+          }
           await handleDomSummary(msg.jobId, msg.summary, msg.lichessGameId || null, msg.url || msg.canonicalUrl || null);
           sendResponse({ ok: true });
           return;
@@ -1370,33 +2141,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
 
         case 'FOCUS_JOB_TAB': {
-          const store = await getStore();
-          const job = store.jobsById[msg.jobId];
-          if (job?.tabId != null) {
-            try {
-              const tab = await chrome.tabs.update(job.tabId, { active: true });
-              if (tab?.windowId != null) {
-                await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
-              }
-              sendResponse({ ok: true });
-              return;
-            } catch {
-              // Tab may have been closed; fall through to opening URL.
-            }
-          }
-          const fallbackUrl = job?.lichessUrl || 'https://lichess.org/paste';
-          await chrome.tabs.create({ url: fallbackUrl, active: true });
+          await focusJobTab(msg.jobId);
           sendResponse({ ok: true });
           return;
         }
 
         case 'CANCEL_JOB': {
-          activePolls.delete(msg.jobId);
-          activeRedirectWatchers.delete(msg.jobId);
+          clearJobNotification(msg.jobId);
           await updateJob(msg.jobId, {
             status: 'cancelled',
             statusMessage: 'Cancelled',
+            nextPollAt: null,
           });
+          await releaseOwnedTab(msg.jobId, 'cancelled');
+          await scheduleNextJobWakeup();
           sendResponse({ ok: true });
           return;
         }

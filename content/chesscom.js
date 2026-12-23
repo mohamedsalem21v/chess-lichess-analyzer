@@ -15,7 +15,7 @@
     settings: {
       autoAnalyze: true,
       openInBackground: true,
-      autoCloseTab: false,
+      autoCloseTab: true,
       showOverlay: true,
       chessComUsername: '',
     },

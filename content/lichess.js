@@ -10,6 +10,19 @@
   let monitorInterval = null;
   let lastReportedGameId = null;
   let lastReportedSummaryHash = null;
+  const submittedJobIds = new Set();
+
+  function stopMonitoring() {
+    activeMonitorJobId = null;
+    if (monitorObserver) {
+      monitorObserver.disconnect();
+      monitorObserver = null;
+    }
+    if (monitorInterval) {
+      clearInterval(monitorInterval);
+      monitorInterval = null;
+    }
+  }
 
   function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
@@ -299,6 +312,12 @@
 
   function reportCurrentState(jobId, forceSummary = false) {
     if (!jobId) return;
+    const handleReply = (res) => {
+      if (chrome.runtime.lastError || res?.stop) {
+        stopMonitoring();
+      }
+    };
+
     const gameId = extractGameIdFromPage();
     if (gameId && gameId !== lastReportedGameId) {
       lastReportedGameId = gameId;
@@ -307,7 +326,27 @@
         jobId,
         lichessGameId: gameId,
         lichessUrl: `https://lichess.org/${gameId}`,
-      }).catch(() => {});
+      }, handleReply);
+    }
+
+    if (detectBotChallenge()) {
+      chrome.runtime.sendMessage({
+        type: 'LICHESS_PASTE_NEEDS_USER',
+        jobId,
+        reason: 'challenge',
+        message: 'Lichess requires verification. Click here or open the Lichess tab to complete it.',
+      }, handleReply);
+      return;
+    }
+
+    if (/^\/(?:login|signup)(?:\/|$)/i.test(location.pathname)) {
+      chrome.runtime.sendMessage({
+        type: 'LICHESS_PASTE_NEEDS_USER',
+        jobId,
+        reason: 'login',
+        message: 'Sign in to Lichess (free) to enable server computer analysis, or import anyway for local browser Stockfish.',
+      }, handleReply);
+      return;
     }
 
     const summary = extractDomSummary();
@@ -322,7 +361,7 @@
           canonicalUrl: getCanonicalUrl(),
           lichessGameId: gameId,
           summary,
-        }).catch(() => {});
+        }, handleReply);
       }
       return;
     }
@@ -337,15 +376,14 @@
           reqState === 'not_requested'
             ? 'Open the Lichess tab and click "Request a computer analysis".'
             : undefined,
-      }).catch(() => {});
+      }, handleReply);
     }
   }
 
   function startMonitoring(jobId) {
     if (!jobId) return;
+    stopMonitoring();
     activeMonitorJobId = jobId;
-    if (monitorObserver) monitorObserver.disconnect();
-    if (monitorInterval) clearInterval(monitorInterval);
 
     reportCurrentState(jobId);
 
@@ -359,20 +397,17 @@
     const startedAt = Date.now();
     monitorInterval = setInterval(() => {
       if (!activeMonitorJobId || Date.now() - startedAt > 180000) {
-        clearInterval(monitorInterval);
-        monitorInterval = null;
-        if (monitorObserver) {
-          monitorObserver.disconnect();
-          monitorObserver = null;
-        }
+        stopMonitoring();
         return;
       }
       reportCurrentState(activeMonitorJobId);
-    }, 1500);
+    }, 2000);
   }
 
   async function handlePasteSubmission(instruction) {
     const { jobId, pgn, allowAnonymous } = instruction;
+    if (!jobId || submittedJobIds.has(jobId)) return;
+    submittedJobIds.add(jobId);
 
     if (detectBotChallenge()) {
       chrome.runtime.sendMessage({
@@ -472,13 +507,28 @@
     }
   }
 
-  // Answer on-demand inspection queries from background worker.
+  // Answer on-demand inspection, push submit, and stop commands from background worker.
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg?.type === 'SUBMIT_PASTE' && msg.jobId) {
+      handlePasteSubmission(msg);
+      sendResponse({ ok: true });
+      return false;
+    }
+    if (msg?.type === 'STOP_MONITORING') {
+      if (!msg.jobId || !activeMonitorJobId || msg.jobId === activeMonitorJobId) {
+        stopMonitoring();
+      }
+      sendResponse({ ok: true });
+      return false;
+    }
     if (msg?.type === 'CHECK_ANALYSIS_DOM') {
       const gameId = extractGameIdFromPage();
       const summary = extractDomSummary();
       const requestState = detectRequestButtonState();
-      if (msg.jobId) {
+      const challenge = detectBotChallenge();
+      if (msg.stop) {
+        stopMonitoring();
+      } else if (msg.jobId) {
         activeMonitorJobId = msg.jobId;
         if (summary) {
           lastReportedSummaryHash = JSON.stringify(summary);
@@ -491,6 +541,7 @@
         lichessGameId: gameId,
         summary,
         requestState,
+        challenge,
       });
       return false;
     }
@@ -505,6 +556,7 @@
     },
     (res) => {
       if (chrome.runtime.lastError || !res || res.action === 'IDLE') {
+        if (res?.stop) stopMonitoring();
         return;
       }
       if (res.action === 'SUBMIT_PASTE') {

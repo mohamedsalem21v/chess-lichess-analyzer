@@ -41,8 +41,8 @@ A Manifest V3 browser extension that automatically detects when your game finish
 Click the extension icon → **Settings**:
 
 - **Auto-analyze finished games** (default: On)
-- **Run Lichess tab in background** (default: On)
-- **Auto-close Lichess tab when done** (default: Off)
+- **Run Lichess tab in background** (default: On — opens `lichess.org/paste` with `active: false` and never steals focus)
+- **Auto-close Lichess tab when done** (default: On — safely closes only the extension's unvisited temporary tab; never closes pre-existing Lichess tabs or tabs you switched to)
 - **Show Chess.com overlay panel** (default: On)
 - **Chess.com username (optional)**: speeds up Public API lookup and always highlights your side.
 
@@ -54,7 +54,8 @@ chess-lichess-analyzer/
 ├── background.js               # Service worker: jobs, /paste tab lifecycle, polling, cache
 ├── shared/
 │   ├── pgn-utils.js            # PGN parsing, building, validation, URL helpers
-│   └── analysis-parser.js      # Lichess JSON & PGN-eval parsers, win%/accuracy math
+│   ├── analysis-parser.js      # Lichess JSON & PGN-eval parsers, win%/accuracy math
+│   └── tab-lifecycle.js        # Pure MV3 tab ownership, state machine & backoff helpers
 ├── content/
 │   ├── chesscom.js             # Game-over detection, PGN extraction, Shadow DOM overlay
 │   └── lichess.js              # Extension-scoped lichess.org/paste auto-submit & DOM fallback
@@ -69,6 +70,7 @@ chess-lichess-analyzer/
 
 ## Notes & Troubleshooting
 
-- **CAPTCHA / verification**: If Lichess ever presents a bot check or verification prompt, the extension pauses and focuses the Lichess tab so you can complete it directly.
+- **CAPTCHA / verification**: If Lichess ever presents a bot check, verification prompt, or expired login session, the extension does **not** steal focus from Chess.com — it shows a browser notification (and marks the overlay/popup with `!`) so you can click to open the tab and complete it directly.
+- **MV3 background reliability**: Active jobs and owned temporary tab IDs are persisted in `chrome.storage.local` and backed by `chrome.alarms`, so analysis continues cleanly even if Chrome suspends and restarts the service worker.
 - **Game not showing in overlay yet?**: Chess.com's UI changes periodically; click the extension icon → **Analyze Current Chess.com Game** to trigger extraction (which also checks the Share → PGN dialog), or paste the PGN manually in the popup.
 - **Accuracy source**: Whenever Lichess's API returns server-computed accuracy/ACPL, those exact values are displayed. If a fallback path only receives per-move `[%eval]` tags, accuracy is computed locally using Lichess's published win%-drop formula.

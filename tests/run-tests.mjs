@@ -24,6 +24,17 @@ import {
   winDropToAccuracy,
 } from '../shared/analysis-parser.js';
 
+import {
+  TIMING,
+  canSafelyCloseTab,
+  canTransitionJobStatus,
+  classifyLichessTabUrl,
+  getPollDelayMs,
+  isJobTimedOut,
+  shouldFinalizeWithDomFallback,
+  shouldNotifyUser,
+} from '../shared/tab-lifecycle.js';
+
 let passed = 0;
 let failed = 0;
 
@@ -280,6 +291,119 @@ run('parseLichessAnnotatedPgn parses inline [%eval], NAGs, and variations', () =
   assertEqual(parsed.players.black.blunder, 1, 'detected black blunder');
   assertEqual(parsed.keyMoments[0].bestSan, 'g6', 'bestSan from comment/variation');
   assert(parsed.players.white.accuracy > parsed.players.black.accuracy, 'white higher accuracy than black');
+});
+
+// --- tab-lifecycle tests ---
+
+run('canTransitionJobStatus enforces monotonic forward state machine', () => {
+  assert(canTransitionJobStatus('opening_paste', 'submitting'), 'opening -> submitting');
+  assert(canTransitionJobStatus('submitting', 'waiting_redirect'), 'submitting -> waiting');
+  assert(canTransitionJobStatus('waiting_redirect', 'analyzing'), 'waiting -> analyzing');
+  assert(canTransitionJobStatus('analyzing', 'completed'), 'analyzing -> completed');
+  assert(!canTransitionJobStatus('analyzing', 'waiting_redirect'), 'no regress analyzing -> waiting');
+  assert(!canTransitionJobStatus('analyzing', 'opening_paste'), 'no regress analyzing -> opening');
+  assert(!canTransitionJobStatus('completed', 'analyzing'), 'completed is terminal');
+  assert(!canTransitionJobStatus('completed', 'error'), 'completed cannot become error');
+  assert(!canTransitionJobStatus('cancelled', 'analyzing'), 'cancelled is terminal');
+  assert(canTransitionJobStatus('challenge', 'analyzing'), 'challenge resumes on game redirect');
+  assert(canTransitionJobStatus('needs_login', 'analyzing'), 'needs_login resumes on game redirect');
+  assert(!canTransitionJobStatus('error', 'waiting_redirect'), 'error cannot regress to waiting');
+  assert(canTransitionJobStatus('error', 'analyzing'), 'error can recover if owned tab yields game');
+});
+
+run('classifyLichessTabUrl detects paste, game, login, challenge, network error, unexpected', () => {
+  assertEqual(classifyLichessTabUrl('https://lichess.org/paste'), { kind: 'paste', gameId: null }, 'paste');
+  assertEqual(classifyLichessTabUrl('https://lichess.org/import'), { kind: 'import', gameId: null }, 'import');
+  assertEqual(classifyLichessTabUrl('https://lichess.org/AbCd1234/black'), { kind: 'game', gameId: 'AbCd1234' }, 'game');
+  assertEqual(classifyLichessTabUrl('https://lichess.org/AbCd1234EfGh'), { kind: 'game', gameId: 'AbCd1234' }, '12-char game');
+  assertEqual(classifyLichessTabUrl('https://lichess.org/login?referrer=/paste'), { kind: 'login', gameId: null }, 'login');
+  assertEqual(classifyLichessTabUrl('https://lichess.org/verify'), { kind: 'challenge', gameId: null }, 'verify challenge');
+  assertEqual(classifyLichessTabUrl('chrome-error://chromewebdata/'), { kind: 'network_error', gameId: null }, 'network error');
+  assertEqual(classifyLichessTabUrl('https://lichess.org/'), { kind: 'unexpected', gameId: null }, 'home redirect unexpected');
+  assertEqual(classifyLichessTabUrl('https://example.com/other'), { kind: 'unexpected', gameId: null }, 'external unexpected');
+});
+
+run('canSafelyCloseTab protects pre-existing, active, visited, and user-action tabs', () => {
+  const baseJob = { jobId: 'j1', tabId: 42, status: 'completed', lichessGameId: 'AbCd1234' };
+  const owned = { jobId: 'j1', userVisited: false };
+  const bgTab = { id: 42, active: false };
+  const fgTab = { id: 42, active: true };
+
+  // Safe auto-close on completed background owned tab.
+  assert(
+    canSafelyCloseTab({ tabId: 42, job: baseJob, ownedEntry: owned, tabInfo: bgTab, settings: { autoCloseTab: true }, reason: 'completed' }),
+    'closes owned unvisited inactive tab on completed'
+  );
+  // Respects autoCloseTab: false.
+  assert(
+    !canSafelyCloseTab({ tabId: 42, job: baseJob, ownedEntry: owned, tabInfo: bgTab, settings: { autoCloseTab: false }, reason: 'completed' }),
+    'keeps tab open when autoCloseTab is false'
+  );
+  // Never closes pre-existing / unowned tab.
+  assert(
+    !canSafelyCloseTab({ tabId: 42, job: baseJob, ownedEntry: null, tabInfo: bgTab, settings: { autoCloseTab: true }, reason: 'completed' }),
+    'never closes unowned tab'
+  );
+  assert(
+    !canSafelyCloseTab({ tabId: 42, job: baseJob, ownedEntry: { jobId: 'other', userVisited: false }, tabInfo: bgTab, settings: { autoCloseTab: true }, reason: 'completed' }),
+    'never closes tab owned by different job'
+  );
+  // Never closes tab the user switched to or is actively viewing.
+  assert(
+    !canSafelyCloseTab({ tabId: 42, job: baseJob, ownedEntry: { jobId: 'j1', userVisited: true }, tabInfo: bgTab, settings: { autoCloseTab: true }, reason: 'completed' }),
+    'never closes visited tab'
+  );
+  assert(
+    !canSafelyCloseTab({ tabId: 42, job: baseJob, ownedEntry: owned, tabInfo: fgTab, settings: { autoCloseTab: true }, reason: 'completed' }),
+    'never closes currently active tab'
+  );
+  // Never closes tabs awaiting user action or local board.
+  assert(
+    !canSafelyCloseTab({ tabId: 42, job: { ...baseJob, status: 'challenge' }, ownedEntry: owned, tabInfo: bgTab, settings: { autoCloseTab: true }, reason: 'superseded' }),
+    'never closes challenge tab via superseded without cancelling first'
+  );
+  assert(
+    !canSafelyCloseTab({ tabId: 42, job: { ...baseJob, status: 'needs_login' }, ownedEntry: owned, tabInfo: bgTab, settings: { autoCloseTab: true }, reason: 'completed' }),
+    'never closes login tab'
+  );
+  assert(
+    !canSafelyCloseTab({ tabId: 42, job: { ...baseJob, status: 'completed_local' }, ownedEntry: owned, tabInfo: bgTab, settings: { autoCloseTab: true }, reason: 'completed' }),
+    'never closes local board tab'
+  );
+  // Cleans up cancelled or pre-redirect errors safely.
+  assert(
+    canSafelyCloseTab({ tabId: 42, job: { ...baseJob, status: 'cancelled' }, ownedEntry: owned, tabInfo: bgTab, settings: { autoCloseTab: false }, reason: 'cancelled' }),
+    'cleans up cancelled unvisited owned tab'
+  );
+  assert(
+    canSafelyCloseTab({ tabId: 42, job: { ...baseJob, status: 'error', lichessGameId: null }, ownedEntry: owned, tabInfo: bgTab, settings: { autoCloseTab: true }, reason: 'pre_redirect_error' }),
+    'cleans up unvisited pre-redirect error tab'
+  );
+  assert(
+    !canSafelyCloseTab({ tabId: 42, job: { ...baseJob, status: 'error', lichessGameId: 'AbCd1234' }, ownedEntry: owned, tabInfo: bgTab, settings: { autoCloseTab: true }, reason: 'pre_redirect_error' }),
+    'does not treat post-redirect error as pre_redirect_error'
+  );
+});
+
+run('getPollDelayMs, shouldFinalizeWithDomFallback, isJobTimedOut, shouldNotifyUser', () => {
+  assert(getPollDelayMs(1) < getPollDelayMs(12), 'backoff increases with attempts');
+  assertEqual(getPollDelayMs(2, { rateLimited: true }), TIMING.RATE_LIMIT_DELAY_MS, '429 backoff');
+  assertEqual(getPollDelayMs(10, { hasDomSummary: true }), 3500, 'short grace retry on DOM summary');
+
+  const now = 1_000_000;
+  assert(!shouldFinalizeWithDomFallback({ pendingDomSummary: { white: {} }, domSummaryCapturedAt: now - 2000, domApiRetries: 1 }, now), 'waits for API during grace window');
+  assert(shouldFinalizeWithDomFallback({ pendingDomSummary: { white: {} }, domSummaryCapturedAt: now - TIMING.DOM_API_GRACE_MS, domApiRetries: 1 }, now), 'falls back after grace window');
+  assert(shouldFinalizeWithDomFallback({ pendingDomSummary: { white: {} }, domSummaryCapturedAt: now - 1000, domApiRetries: TIMING.MAX_DOM_API_RETRIES }, now), 'falls back after max retries');
+
+  assertEqual(isJobTimedOut({ status: 'waiting_redirect', submittedAt: now - 1000 }, now), null, 'redirect not timed out');
+  assert(isJobTimedOut({ status: 'waiting_redirect', submittedAt: now - TIMING.REDIRECT_TIMEOUT_MS - 1 }, now)?.timedOut, 'redirect timed out');
+  assert(isJobTimedOut({ status: 'analyzing', analysisStartedAt: now - TIMING.ANALYSIS_TIMEOUT_MS - 1 }, now)?.timedOut, 'analysis timed out');
+  assertEqual(isJobTimedOut({ status: 'completed', createdAt: 0 }, now), null, 'completed never times out');
+
+  assert(shouldNotifyUser({ notifiedStatus: null }, 'challenge'), 'notifies on challenge');
+  assert(!shouldNotifyUser({ notifiedStatus: 'challenge' }, 'challenge'), 'dedupes same challenge notification');
+  assert(shouldNotifyUser({ notifiedStatus: 'needs_login' }, 'challenge'), 'notifies on status change');
+  assert(!shouldNotifyUser({ notifiedStatus: null }, 'analyzing'), 'never notifies on normal analyzing state');
 });
 
 print(`\nTotal assertions passed: ${passed}, failed: ${failed}`);
