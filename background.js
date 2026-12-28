@@ -931,7 +931,7 @@ async function fetchLichessAnalysisTick(gameId, pgn, attempt = 1, forceStrategy 
   };
 
   if (strategy === 'api') {
-    const url = `https://lichess.org/api/game/export/${encodeURIComponent(gameId)}?evals=true&accuracy=true&opening=true&clocks=true`;
+    const url = `https://lichess.org/game/export/${encodeURIComponent(gameId)}?evals=true&accuracy=true&opening=true&clocks=true`;
     const res = await fetchJsonWithTimeout(url, { Accept: 'application/json' });
     if (res.status === 429) return { source: 'api', kind: 'rate_limited', result: null, completion: null, rateLimited: true, status: 429 };
     if (res.ok && res.data) return evaluateJsonPayload(res.data, 'api');
@@ -1072,7 +1072,10 @@ async function handleDomSummary(
   });
 
   // Track stability: any change or in-progress indicator resets stability AND API candidates.
-  const sameAsBefore = job.domSummarySignature === signature && !analysisInProgress;
+  const sameAsBefore =
+    job.domSummarySignature === signature &&
+    !analysisInProgress &&
+    !job.domAnalysisInProgress;
   const domSummaryStableSince = analysisInProgress
     ? now
     : sameAsBefore
@@ -1323,19 +1326,21 @@ async function inspectOwnedTabNow(jobId, { skipImmediateTick = false } = {}) {
   return false;
 }
 
-function trackStableCandidate(existing, signature, now, forceReset = false) {
+function trackStableCandidate(existing, signature, now, forceReset = false, source = null) {
   if (forceReset || !signature) {
-    return { signature: signature || '', firstSeenAt: now, confirmations: 1 };
+    return { signature: signature || '', source, firstSeenAt: now, confirmations: 1 };
   }
   if (existing && existing.signature === signature) {
     return {
       signature,
+      source: source || existing.source || null,
       firstSeenAt: existing.firstSeenAt || now,
       confirmations: (existing.confirmations || 1) + 1,
     };
   }
   return {
     signature,
+    source,
     firstSeenAt: now,
     confirmations: 1,
   };
@@ -1468,13 +1473,16 @@ async function runJobTick(jobId) {
     if (job.status === 'analyzing' && job.lichessGameId) {
       const attempt = (job.pollAttempts || 0) + 1;
 
-      // Once a JSON candidate is being confirmed for stability, keep polling JSON ('api')
-      // so consecutive snapshots compare like-for-like fields/evals/depths.
+      // Once a JSON or PGN candidate is being confirmed for stability, keep polling the
+      // same source that produced it so consecutive snapshots compare like-for-like fields
+      // instead of oscillating across endpoints and wiping stability.
       const forceStrategy = job.pendingApiCandidate
-        ? 'api'
-        : job.pendingDomSummary
-          ? (['api', 'ids', 'web', 'pgn'][(job.domApiRetries || 0) % 4])
-          : null;
+        ? (job.pendingApiCandidate.source || 'api')
+        : job.pendingPgnCandidate
+          ? (job.pendingPgnCandidate.source || 'pgn')
+          : job.pendingDomSummary
+            ? (['api', 'ids', 'web', 'pgn'][(job.domApiRetries || 0) % 4])
+            : null;
 
       const fetched = await fetchLichessAnalysisTick(job.lichessGameId, job.pgn, attempt, forceStrategy);
       const tickNow = Date.now();
@@ -1585,7 +1593,8 @@ async function runJobTick(jobId) {
           freshJob.pendingApiCandidate,
           fetched.completion.signature,
           tickNow,
-          changed
+          changed,
+          fetched.source
         );
         const stableMs = tickNow - (nextCand.firstSeenAt || tickNow);
 
@@ -1668,7 +1677,8 @@ async function runJobTick(jobId) {
           freshJob.pendingApiCandidate,
           fetched.completion.signature,
           tickNow,
-          changed
+          changed,
+          fetched.source
         );
         const stableMs = tickNow - (nextCand.firstSeenAt || tickNow);
 
@@ -1746,7 +1756,8 @@ async function runJobTick(jobId) {
           freshJob.pendingPgnCandidate,
           fetched.completion.signature,
           tickNow,
-          changed
+          changed,
+          fetched.source
         );
         const stableMs = tickNow - (nextPgnCand.firstSeenAt || tickNow);
 

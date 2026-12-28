@@ -258,10 +258,43 @@ function makeCompleteJson(id = 'AbCd1234', { accuracyW = 97.1, accuracyB = 55.0,
   };
 }
 
-function setApiResponse(payload) {
-  fetchHandler = async (url) => {
-    if (url.includes('export/')) {
-      return { ok: true, status: 200, json: async () => payload, text: async () => JSON.stringify(payload) };
+function makeCompleteAnnotatedPgn(id = 'PgnOnly1') {
+  return `[Event "Imported game"]
+[Site "https://lichess.org/${id}"]
+[White "Alice"]
+[Black "Bob"]
+[Result "1-0"]
+
+1. e4 { [%eval 0.20] } 1... e5 { [%eval 0.25] } 2. Qh5 { [%eval 0.00] } 2... Nc6 { [%eval 0.05] } 3. Bc4 { [%eval -0.05] } 3... Nf6?? { [%eval #1] Blunder. g6 was best. } 4. Qxf7# { [%eval #0] } 1-0
+`;
+}
+
+// Track every requested URL so tests can assert we never hit nonexistent routes or oscillate.
+const fetchedUrls = [];
+
+// Mimic REAL Lichess routing strictly:
+//   - GET /api/game/export/{id} -> ALWAYS 404 HTML (does not exist on Lichess!)
+//   - GET /game/export/{id} (Accept: application/json) -> 200 JSON
+//   - POST /api/games/export/_ids -> 200 NDJSON
+//   - GET /game/export/{id} (Accept: application/x-chess-pgn...) -> 200 PGN
+function setApiResponse(payload, { allowWebJson = true, allowIds = true, allowPgn = false, pgnText = '' } = {}) {
+  fetchHandler = async (url, opts = {}) => {
+    fetchedUrls.push({ url, method: opts?.method || 'GET', accept: opts?.headers?.Accept || '' });
+    if (url.includes('/api/game/export/')) {
+      return { ok: false, status: 404, json: async () => ({}), text: async () => '<html>404 Not Found</html>' };
+    }
+    if (url.includes('/api/games/export/_ids')) {
+      if (!allowIds || !payload) return { ok: false, status: 404, json: async () => ({}), text: async () => '' };
+      return { ok: true, status: 200, json: async () => payload, text: async () => `${JSON.stringify(payload)}\n` };
+    }
+    if (url.includes('/game/export/')) {
+      const accept = String(opts?.headers?.Accept || '');
+      if (accept.includes('json')) {
+        if (!allowWebJson || !payload) return { ok: false, status: 404, json: async () => ({}), text: async () => '' };
+        return { ok: true, status: 200, json: async () => payload, text: async () => JSON.stringify(payload) };
+      }
+      if (!allowPgn || !pgnText) return { ok: false, status: 404, json: async () => ({}), text: async () => '' };
+      return { ok: true, status: 200, json: async () => ({}), text: async () => pgnText };
     }
     return { ok: false, status: 404, json: async () => ({}), text: async () => '' };
   };
@@ -510,6 +543,284 @@ assert(calls.notifCreate.some((n) => n.id === `job-attn:${jobId5}`), 'notificati
 assert(!calls.tabsUpdate.some((u) => u.patch?.active === true), 'never auto-activates any tab during silent operation');
 assert(tabs.has(tab5), 'challenge tab stays open for user verification');
 assert(calls.alarmsClear.length > 0, 'clears backup alarm once idle');
+
+// --- Regression Test 7: Never requests nonexistent /api/game/export/ route ---
+assert(
+  !fetchedUrls.some((f) => f.url.includes('/api/game/export/')),
+  'never requests nonexistent /api/game/export/{id} endpoint'
+);
+
+// --- Regression Test 8: Depth unavailable (null/omitted) still completes cleanly after stability ---
+const startRes6 = await sendMsg({
+  type: 'START_ANALYSIS',
+  sourceGameId: '6000',
+  sourceUrl: 'https://www.chess.com/game/live/6000',
+  pgn: makeSamplePgn('6000'),
+  userColor: 'white',
+}, tabs.get(10));
+const jobId6 = startRes6.job.jobId;
+const tab6 = startRes6.job.tabId;
+tabs.get(tab6).url = 'https://lichess.org/NoDepth1';
+for (const fn of listeners.tabsOnUpdated) {
+  await fn(tab6, { url: 'https://lichess.org/NoDepth1', status: 'complete' }, tabs.get(tab6));
+}
+setApiResponse(makeCompleteJson('NoDepth1', { accuracyW: 93.4, depth: null }));
+await confirmStable(jobId6);
+assertEqual(storage.jobsById[jobId6].status, 'completed', 'completes cleanly when depth is unavailable');
+assertEqual(storage.jobsById[jobId6].finalizationReport.completionPath, 'json_complete_stable', 'no-depth job uses json_complete_stable');
+assertEqual(storage.jobsById[jobId6].finalizationReport.finalDepthStats.hasDepth, false, 'records hasDepth=false accurately');
+assert(!tabs.has(tab6), 'closes tab after no-depth completion');
+
+// --- Regression Test 9: Source pinning when 'ids' succeeds while /game/export/{id} 404s ---
+// Previously in v1.3.0 this oscillated forever (ids 1/3 -> forced 'api' 404 -> wiped -> ids 1/3).
+fetchedUrls.length = 0;
+const startRes7 = await sendMsg({
+  type: 'START_ANALYSIS',
+  sourceGameId: '7000',
+  sourceUrl: 'https://www.chess.com/game/live/7000',
+  pgn: makeSamplePgn('7000'),
+  userColor: 'white',
+}, tabs.get(10));
+const jobId7 = startRes7.job.jobId;
+const tab7 = startRes7.job.tabId;
+tabs.get(tab7).url = 'https://lichess.org/IdsPin01';
+for (const fn of listeners.tabsOnUpdated) {
+  await fn(tab7, { url: 'https://lichess.org/IdsPin01', status: 'complete' }, tabs.get(tab7));
+}
+setApiResponse(makeCompleteJson('IdsPin01', { accuracyW: 95.8, depth: 18 }), { allowWebJson: false, allowIds: true });
+await fireAlarm(jobId7, 4_000);  // attempt 1: api -> 404
+await fireAlarm(jobId7, 4_000);  // attempt 2: api -> 404
+await fireAlarm(jobId7, 4_000);  // attempt 3: ids -> 200 complete (1/3), pins to 'ids'!
+assertEqual(storage.jobsById[jobId7].pendingApiCandidate?.source, 'ids', 'pins pendingApiCandidate source to ids');
+await fireAlarm(jobId7, 7_000);  // attempt 4: pinned 'ids' -> 2/3
+assertEqual(storage.jobsById[jobId7].pendingApiCandidate?.confirmations, 2, 'reaches 2/3 without oscillating to api');
+await fireAlarm(jobId7, 7_000);  // attempt 5: pinned 'ids' -> 3/3 (14s < 20s)
+assertEqual(storage.jobsById[jobId7].status, 'analyzing', 'waits for 20s grace at 14s on pinned ids');
+await fireAlarm(jobId7, 7_000);  // attempt 6: pinned 'ids' -> 4/3 (21s >= 20s) -> FINALIZE!
+assertEqual(storage.jobsById[jobId7].status, 'completed', 'ids-sourced candidate finalizes cleanly without oscillation');
+assertEqual(storage.jobsById[jobId7].finalizationReport.conditions.source, 'ids', 'finalized from pinned ids source');
+assert(!tabs.has(tab7), 'closes tab after ids-pinned completion');
+
+// --- Regression Test 10: Source pinning for 'pgn' fallback when JSON endpoints return 404 ---
+const startRes8 = await sendMsg({
+  type: 'START_ANALYSIS',
+  sourceGameId: '8000',
+  sourceUrl: 'https://www.chess.com/game/live/8000',
+  pgn: makeSamplePgn('8000'),
+  userColor: 'white',
+}, tabs.get(10));
+const jobId8 = startRes8.job.jobId;
+const tab8 = startRes8.job.tabId;
+tabs.get(tab8).url = 'https://lichess.org/PgnPin01';
+for (const fn of listeners.tabsOnUpdated) {
+  await fn(tab8, { url: 'https://lichess.org/PgnPin01', status: 'complete' }, tabs.get(tab8));
+}
+setApiResponse(null, { allowWebJson: false, allowIds: false, allowPgn: true, pgnText: makeCompleteAnnotatedPgn('PgnPin01') });
+await fireAlarm(jobId8, 4_000);  // attempt 1: api -> 404
+await fireAlarm(jobId8, 4_000);  // attempt 2: api -> 404
+await fireAlarm(jobId8, 4_000);  // attempt 3: ids -> 404
+await fireAlarm(jobId8, 4_000);  // attempt 4: pgn -> 200 pgn_complete (1/4), pins to 'pgn'!
+assertEqual(storage.jobsById[jobId8].pendingPgnCandidate?.source, 'pgn', 'pins pendingPgnCandidate source to pgn');
+await fireAlarm(jobId8, 7_000);  // 2/4 (7s)
+await fireAlarm(jobId8, 7_000);  // 3/4 (14s)
+await fireAlarm(jobId8, 7_000);  // 4/4 (21s < 30s)
+assertEqual(storage.jobsById[jobId8].status, 'analyzing', 'pgn fallback still enforces 30s grace window');
+await fireAlarm(jobId8, 7_000);  // 5/4 (28s < 30s)
+await fireAlarm(jobId8, 7_000);  // 6/4 (35s >= 30s) -> FINALIZE!
+assertEqual(storage.jobsById[jobId8].status, 'completed', 'pgn-pinned candidate completes after 4+ polls and 30s');
+assertEqual(storage.jobsById[jobId8].finalizationReport.completionPath, 'pgn_complete_stable_fallback', 'logs pgn_complete_stable_fallback');
+assert(!tabs.has(tab8), 'closes tab after pgn completion');
+
+// --- Regression Test 11: Persistent DOM progress indicator stays analyzing until timeout -> error ---
+const startRes9 = await sendMsg({
+  type: 'START_ANALYSIS',
+  sourceGameId: '9000',
+  sourceUrl: 'https://www.chess.com/game/live/9000',
+  pgn: makeSamplePgn('9000'),
+  userColor: 'white',
+}, tabs.get(10));
+const jobId9 = startRes9.job.jobId;
+const tab9 = startRes9.job.tabId;
+tabs.get(tab9).url = 'https://lichess.org/BusyStuk';
+for (const fn of listeners.tabsOnUpdated) {
+  await fn(tab9, { url: 'https://lichess.org/BusyStuk', status: 'complete' }, tabs.get(tab9));
+}
+domMockByTab.set(tab9, {
+  lichessGameId: 'BusyStuk',
+  analysisInProgress: true,
+  inProgressReason: 'banner:.future-game-analysis:Analysing...',
+  summary: { white: { acpl: 10, accuracy: 95 }, black: { acpl: 90, accuracy: 60 } },
+});
+setApiResponse(makeCompleteJson('BusyStuk', { accuracyW: 95.0, depth: 18 }));
+await fireAlarm(jobId9, 10_000);
+await fireAlarm(jobId9, 40_000);
+await fireAlarm(jobId9, 40_000);
+assertEqual(storage.jobsById[jobId9].status, 'analyzing', 'persistent DOM busy indicator blocks completion indefinitely');
+// Advance past 5-minute analysis timeout -> MUST transition to error (never silently complete via DOM fallback!).
+await fireAlarm(jobId9, 250_000);
+assertEqual(storage.jobsById[jobId9].status, 'error', 'persistent DOM busy indicator transitions to error on 5-min timeout');
+assertEqual(storage.jobsById[jobId9].result, null, 'error after timeout exposes null result');
+
+// --- Regression Test 12: SW suspension & recovery resumes persisted pinned candidate via chrome.alarms ---
+const recJobId = 'job-sw-resume-pinned';
+const recTabId = 888;
+const recGameId = 'SwResum1';
+const recPayload = makeCompleteJson(recGameId, { accuracyW: 96.2, depth: 20 });
+const { evaluateLichessAnalysisCompletion } = await import('../shared/analysis-parser.js');
+const recEval = evaluateLichessAnalysisCompletion(recPayload, makeSamplePgn('9100'));
+tabs.set(recTabId, { id: recTabId, windowId: 1, url: `https://lichess.org/${recGameId}`, active: false, status: 'complete' });
+domMockByTab.set(recTabId, { lichessGameId: recGameId, analysisInProgress: false });
+storage.ownedTabs[String(recTabId)] = { jobId: recJobId, createdAt: fakeNow - 25_000, userVisited: false, role: 'paste' };
+storage.tabToJobId[String(recTabId)] = recJobId;
+storage.jobsById[recJobId] = {
+  jobId: recJobId,
+  dedupeKey: 'chesscom:9100',
+  sourceGameId: '9100',
+  pgn: makeSamplePgn('9100'),
+  players: { white: 'Alice', black: 'Bob' },
+  userColor: 'white',
+  status: 'analyzing',
+  statusMessage: 'Confirming final Lichess analysis (2/3)',
+  createdAt: fakeNow - 30_000,
+  updatedAt: fakeNow - 7_000,
+  analysisStartedAt: fakeNow - 28_000,
+  nextPollAt: fakeNow - 1,
+  pollAttempts: 4,
+  lichessGameId: recGameId,
+  lichessUrl: `https://lichess.org/${recGameId}`,
+  tabId: recTabId,
+  ownedTabIds: [recTabId],
+  tabOwnedByExtension: true,
+  domAnalysisInProgress: false,
+  pendingApiCandidate: { signature: recEval.signature, source: 'ids', firstSeenAt: fakeNow - 21_000, confirmations: 2 },
+  lastPollSnapshot: recEval.snapshot,
+  pollLogs: [],
+  accuracyHistory: [],
+};
+setApiResponse(recPayload, { allowWebJson: false, allowIds: true });
+await fireAlarm(recJobId, 0); // Alarm wakes SW -> runs pinned 'ids' poll -> 3/3 at 21s -> FINALIZES!
+assertEqual(storage.jobsById[recJobId].status, 'completed', 'SW recovery via alarm finishes persisted pinned candidate');
+assertEqual(storage.jobsById[recJobId].finalizationReport.conditions.source, 'ids', 'preserves pinned source across SW recovery');
+assert(!tabs.has(recTabId), 'closes recovered tab after completion');
+
+// --- Regression Test 13: DOM progress indicator that appears then disappears ---
+const startRes10 = await sendMsg({
+  type: 'START_ANALYSIS',
+  sourceGameId: '9200',
+  sourceUrl: 'https://www.chess.com/game/live/9200',
+  pgn: makeSamplePgn('9200'),
+  userColor: 'white',
+}, tabs.get(10));
+const jobId10 = startRes10.job.jobId;
+const tab10 = startRes10.job.tabId;
+tabs.get(tab10).url = 'https://lichess.org/DomClr01';
+for (const fn of listeners.tabsOnUpdated) {
+  await fn(tab10, { url: 'https://lichess.org/DomClr01', status: 'complete' }, tabs.get(tab10));
+}
+domMockByTab.set(tab10, { lichessGameId: 'DomClr01', analysisInProgress: true, inProgressReason: 'selector:progress' });
+setApiResponse(makeCompleteJson('DomClr01', { accuracyW: 94.1, depth: 18 }));
+await fireAlarm(jobId10, 4_000);
+await fireAlarm(jobId10, 25_000);
+assertEqual(storage.jobsById[jobId10].status, 'analyzing', 'DOM busy indicator blocks completion while visible');
+// Progress indicator disappears -> next 3+ polls across >= 20s finalize cleanly!
+domMockByTab.set(tab10, { lichessGameId: 'DomClr01', analysisInProgress: false });
+await confirmStable(jobId10);
+assertEqual(storage.jobsById[jobId10].status, 'completed', 'finalizes cleanly once DOM progress indicator disappears');
+assert(!tabs.has(tab10), 'closes tab after DOM indicator disappears and analysis completes');
+
+// --- Regression Test 14: Verify content/lichess.js visibility & container-text filtering ---
+{
+  const makeEl = ({ tag = 'div', text = '', hidden = false, attrs = {}, style = {}, parent = null, closestMatches = new Set() } = {}) => ({
+    tagName: tag.toUpperCase(),
+    nodeType: 1,
+    isConnected: true,
+    hidden,
+    textContent: text,
+    innerText: text,
+    parentElement: parent,
+    value: '',
+    disabled: false,
+    getAttribute: (k) => attrs[k] ?? null,
+    closest: (sel) => {
+      for (const s of String(sel).split(',').map((x) => x.trim())) {
+        if (closestMatches.has(s)) return {};
+      }
+      return null;
+    },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    _style: style,
+  });
+
+  let checkDomHandler = null;
+  let selectorMap = {};
+  const fakeLocation = { href: 'https://lichess.org/DomTest1', pathname: '/DomTest1' };
+  const fakeWindow = {
+    getComputedStyle: (el) => el?._style || { display: 'block', visibility: 'visible' },
+  };
+  const fakeDocument = {
+    body: { innerText: '' },
+    querySelector: (sel) => (selectorMap[sel] && selectorMap[sel][0]) || null,
+    querySelectorAll: (sel) => selectorMap[sel] || [],
+  };
+  const fakeChrome = {
+    runtime: {
+      lastError: null,
+      sendMessage: (_m, cb) => { if (cb) cb({ action: 'IDLE' }); },
+      onMessage: { addListener: (fn) => { checkDomHandler = fn; } },
+    },
+  };
+
+  let lichessSrc = '';
+  if (typeof imports !== 'undefined' && imports.gi?.Gio) {
+    const file = imports.gi.Gio.File.new_for_path('content/lichess.js');
+    const [ok, bytes] = file.load_contents(null);
+    assert(ok, 'loaded content/lichess.js');
+    lichessSrc = new TextDecoder().decode(bytes);
+  } else {
+    const fs = await import('node:fs');
+    lichessSrc = fs.readFileSync(new globalThis.URL('../content/lichess.js', import.meta.url), 'utf8');
+  }
+  const runLichessContent = new Function('window', 'document', 'location', 'chrome', lichessSrc);
+  runLichessContent(fakeWindow, fakeDocument, fakeLocation, fakeChrome);
+
+  const queryDom = () => {
+    let out = null;
+    checkDomHandler({ type: 'CHECK_ANALYSIS_DOM', jobId: 'dom-test' }, {}, (res) => { out = res; });
+    return out;
+  };
+
+  // Hidden progress bar & hidden parent must NOT block completion.
+  const hiddenParent = makeEl({ style: { display: 'none' } });
+  const childProgress = makeEl({ tag: 'progress', parent: hiddenParent });
+  selectorMap = { progress: [childProgress] };
+  assertEqual(queryDom().analysisInProgress, false, 'hidden progress ancestor does NOT mark analysis in progress');
+
+  // Local eval gauge progressbar must NOT block server analysis completion.
+  const evalBar = makeEl({ attrs: { role: 'progressbar' }, closestMatches: new Set(['.eval-gauge']) });
+  selectorMap = { '[role="progressbar"]': [evalBar] };
+  assertEqual(queryDom().analysisInProgress, false, 'eval-gauge progressbar does NOT mark server analysis in progress');
+
+  // Unrelated text ("remaining" / "pending") in .analyse__underboard .panel must NOT block completion.
+  const panelUnrelated = makeEl({ text: '2m remaining on clock · Pending rematch offer' });
+  selectorMap = { '.analyse__underboard .panel': [panelUnrelated] };
+  assertEqual(queryDom().analysisInProgress, false, 'unrelated "remaining"/"pending" in underboard panel does NOT block');
+
+  // Real visible progress banner inside .analyse__underboard .panel MUST block completion.
+  const panelBusy = makeEl({ text: 'Analysing game... 12/40 moves' });
+  selectorMap = { '.analyse__underboard .panel': [panelBusy] };
+  assertEqual(queryDom().analysisInProgress, true, 'real visible "Analysing game... 12/40 moves" in panel DOES block');
+
+  // Real visible .future-game-analysis banner MUST block completion.
+  const futureBanner = makeEl({ text: 'Waiting for Fishnet' });
+  selectorMap = { '.future-game-analysis': [futureBanner] };
+  assertEqual(queryDom().analysisInProgress, true, 'visible .future-game-analysis banner DOES block');
+
+  // Hidden .future-game-analysis banner must NOT block completion.
+  const hiddenFuture = makeEl({ text: 'Waiting for Fishnet', hidden: true });
+  selectorMap = { '.future-game-analysis': [hiddenFuture] };
+  assertEqual(queryDom().analysisInProgress, false, 'hidden .future-game-analysis banner does NOT block');
+}
 
 if (canRestoreInfo) console.info = origInfo;
 print(`\nBG LIFECYCLE PASS — assertions passed: ${passed}, failed: ${failed}`);

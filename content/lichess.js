@@ -310,6 +310,20 @@
     return null;
   }
 
+  function isElementVisible(el) {
+    if (!el || !el.isConnected) return false;
+    let node = el;
+    while (node && node.nodeType === 1) {
+      if (node.hidden || node.getAttribute?.('aria-hidden') === 'true') return false;
+      if (typeof window.getComputedStyle === 'function') {
+        const style = window.getComputedStyle(node);
+        if (style.display === 'none' || style.visibility === 'hidden') return false;
+      }
+      node = node.parentElement;
+    }
+    return true;
+  }
+
   function getAnalysisInProgressReason() {
     const scope =
       document.querySelector('.analyse__underboard') ||
@@ -323,38 +337,67 @@
       '.analysis__progress',
       '.analysis-progress',
       '.server-eval-pending',
-      '.future-game-analysis .spinner',
-      '.advice-summary .spinner',
-      '.game-analysis .spinner',
       '.analyse__underboard [aria-busy="true"]',
       '.game-analysis [aria-busy="true"]',
     ];
     for (const sel of progressSelectors) {
-      if (scope.querySelector(sel)) {
-        return `selector:${sel}`;
+      const matches = scope.querySelectorAll(sel);
+      for (const el of matches) {
+        if (el.closest?.('.eval-gauge, .ceval')) continue;
+        if (isElementVisible(el)) {
+          return `selector:${sel}`;
+        }
       }
     }
 
-    const bannerSelectors = [
+    const spinnerSelectors = [
+      '.future-game-analysis .spinner',
+      '.advice-summary .spinner',
+      '.game-analysis .spinner',
+    ];
+    for (const sel of spinnerSelectors) {
+      for (const el of document.querySelectorAll(sel)) {
+        if (isElementVisible(el)) {
+          return `selector:${sel}`;
+        }
+      }
+    }
+
+    const strictBannerSelectors = [
       '.future-game-analysis',
       '.game-analysis__status',
-      '.analyse__underboard .message',
-      '.analyse__underboard .panel',
       '.advice-summary__status',
       '.advice-summary__progress',
       '.analyse__tools .status',
     ];
-    for (const sel of bannerSelectors) {
-      const el = document.querySelector(sel);
-      if (!el) continue;
-      const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
-      if (
-        /\b(?:analysing|analyzing|in progress|queued|waiting for fishnet|computing|pending|remaining)\b/i.test(
-          txt
-        ) ||
-        /\b\d+\s*\/\s*\d+\s*(?:moves?|plies?|positions?)\b/i.test(txt)
-      ) {
-        return `banner:${sel}:${txt.slice(0, 80)}`;
+    const strictRe =
+      /\b(?:analysing|analyzing|in progress|queued|waiting for fishnet|computing|pending|remaining)\b/i;
+    const moveCountRe = /\b\d+\s*\/\s*\d+\s*(?:moves?|plies?|positions?)\b/i;
+    for (const sel of strictBannerSelectors) {
+      for (const el of document.querySelectorAll(sel)) {
+        if (!isElementVisible(el)) continue;
+        const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (strictRe.test(txt) || moveCountRe.test(txt)) {
+          return `banner:${sel}:${txt.slice(0, 80)}`;
+        }
+      }
+    }
+
+    // Generic containers can hold unrelated UI words like "remaining" (clock) or "pending" (invites).
+    // Only treat them as busy when they contain explicit server-analysis progress phrasing.
+    const containerBannerSelectors = [
+      '.analyse__underboard .message',
+      '.analyse__underboard .panel',
+    ];
+    const containerRe =
+      /\b(?:computer|server)\s+analysis\s+(?:is\s+)?(?:in progress|queued|pending|running)\b|\b(?:analysing|analyzing)(?:\s*\.\.\.|\s*…|\s+(?:game|moves?|positions?|this|\d))|\bwaiting for (?:fishnet|analysis)\b|\bfishnet\b.*(?:analys|queue|progress)/i;
+    for (const sel of containerBannerSelectors) {
+      for (const el of document.querySelectorAll(sel)) {
+        if (!isElementVisible(el)) continue;
+        const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (containerRe.test(txt) || moveCountRe.test(txt)) {
+          return `banner:${sel}:${txt.slice(0, 80)}`;
+        }
       }
     }
 
@@ -363,6 +406,7 @@
       document.querySelectorAll('button, input[type="submit"], a.button')
     );
     const busyReqBtn = buttons.find((el) => {
+      if (!isElementVisible(el)) return false;
       const label = (el.textContent || el.value || '').trim();
       return (
         /analysing|analyzing|requesting.*analysis/i.test(label) ||
