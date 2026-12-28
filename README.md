@@ -21,8 +21,8 @@ A Manifest V3 browser extension (Chrome / Edge / Brave) that automatically detec
   - Safely auto-closes every temporary tab it created once the final analysis is saved — never closing pre-existing tabs, active tabs, or tabs you switched to.
 - **Strict completion gating & MV3 reliability**:
   - Persists active jobs and owned tab IDs in `chrome.storage.local` with `chrome.alarms` recovery so jobs survive service worker suspension.
-  - Polls Lichess one request per tick with progressive backoff (`4s → 5.5s → 7.5s → 10s → 14s`, `20s` on HTTP 429) across `/api/game/export/{id}`, `_ids` NDJSON, `/game/export/{id}?pgnInJson=true`, and annotated `[%eval]` PGN, plus `.advice-summary` DOM fallback.
-  - Checks live DOM in-progress indicators first, hashes every ply's `eval`/`mate`, `depth`, `best`, `variation`, and `judgment`, tracks both players' accuracies and ACPL across polls, and keeps polling if anything changes.
+  - Polls Lichess one request per tick with progressive backoff (`4s → 5.5s → 7.5s → 10s → 14s`, `20s` on HTTP 429) across `/game/export/{id}` (JSON), `/api/games/export/_ids` (NDJSON), `/game/export/{id}?pgnInJson=true`, and annotated `[%eval]` PGN, plus `.advice-summary` DOM fallback. While confirming stability, it pins to the same endpoint that produced the candidate so consecutive snapshots compare like-for-like fields without oscillating.
+  - Checks visible live DOM in-progress indicators first (ignoring hidden elements, `.eval-gauge`/`.ceval`, and unrelated panel text), hashes every ply's `eval`/`mate`, `depth`, `best`, `variation`, and `judgment`, tracks both players' accuracies and ACPL across polls, and keeps polling if anything changes.
   - Keeps partial/unfinalized results hidden from the overlay and popup until completion is confirmed.
 - **Rich results UI (draggable Shadow DOM overlay on Chess.com + popup dashboard)**:
   - **Accuracy %**, **ACPL**, **Inaccuracy (`?!`) / Mistake (`?`) / Blunder (`??`)** counts for White and Black (highlighting **YOU**)
@@ -128,7 +128,7 @@ gjs -m tests/bg-lifecycle.mjs
 ## Troubleshooting & Limitations
 
 - **CAPTCHA / login prompt**: Lichess requires an authenticated session for server-side analysis and may occasionally show a verification check. The extension leaves that tab open and shows a notification — click the notification (or **Open Lichess Tab**) to complete it directly.
-- **No official `analysisComplete` flag**: Lichess's export API does not expose a definitive completion boolean (and standard `/api/game/export/{id}` responses typically omit per-ply `depth`, though `depth` is tracked whenever present). Completion is therefore inferred using structural completeness + live DOM busy checks + multi-poll eval/depth/accuracy stability with minimum grace windows.
+- **No official `analysisComplete` flag**: Lichess's export API does not expose a definitive completion boolean (and standard `/game/export/{id}` responses typically omit per-ply `depth`, though `depth` is tracked whenever present). Completion is therefore inferred using structural completeness + live DOM busy checks + multi-poll eval/depth/accuracy stability with minimum grace windows.
 - **Accuracy source**: Official Lichess server accuracy/ACPL values are displayed whenever returned. If a fallback path only provides per-move `[%eval]` tags, accuracy is estimated using Lichess's published win%-drop formula.
 - **Game not detected on Chess.com**: If Chess.com updates its UI, click the extension icon → **Analyze Current Chess.com Game** (which also tries the Share → PGN dialog), or paste the PGN manually in the popup.
 - **Debugging early/late results**: Use **Settings → Copy Latest Diagnostic Log** to inspect each poll's source, eval coverage, depths, accuracy history, DOM in-progress reason, and exact accept/reject decision.
