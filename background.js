@@ -5,6 +5,7 @@ import {
   extractLichessGameId,
   hashString,
   parsePgnHeaders,
+  parsePgnMovetext,
   validatePgn,
 } from './shared/pgn-utils.js';
 import {
@@ -980,7 +981,8 @@ async function fetchLichessAnalysisTick(gameId, pgn, attempt = 1, forceStrategy 
       lichessUrl: `https://lichess.org/${gameId}`,
     });
     if (parsedPgn && parsedPgn.hasAnalysis) {
-      const completion = evaluateAnnotatedPgnCompletion(parsedPgn);
+      const expectedMoves = pgn ? parsePgnMovetext(pgn).moves : [];
+      const completion = evaluateAnnotatedPgnCompletion(parsedPgn, expectedMoves.length, pgn);
       if (completion.complete) {
         return { source: 'pgn', kind: 'pgn_complete', result: parsedPgn, completion, rateLimited: false, status: res.status };
       }
@@ -1355,6 +1357,21 @@ function formatProgressText(prefix, progress, elapsedSec) {
   return `${prefix} (${elapsedSec}s)`;
 }
 
+function formatCompletionRejectReason(fetched) {
+  const c = fetched?.completion;
+  if (!c?.reason) return fetched?.kind || 'no_analysis_yet';
+  if (c.reason === 'truncated_mainline' || c.reason === 'move_count_mismatch') {
+    return `${c.reason}:${c.actualPlies}/${c.expectedPlies}`;
+  }
+  if (c.reason === 'move_sequence_mismatch' && c.mismatchIndex != null) {
+    return `${c.reason}:ply${c.mismatchIndex + 1}:${c.expectedSan || '?'}!=${c.actualSan || '?'}`;
+  }
+  if (c.reason === 'missing_final_eval') {
+    return `${c.reason}:${c.analyzedPlies}/${c.totalPlies}`;
+  }
+  return c.reason;
+}
+
 function makePollLogEntry({
   job,
   attempt,
@@ -1383,6 +1400,9 @@ function makePollLogEntry({
     candidateKind,
     movesCount: completion?.movesCount ?? completion?.totalPlies ?? 0,
     evaluatedCount: completion?.evaluatedCount ?? completion?.analyzedPlies ?? 0,
+    expectedPlies: completion?.expectedPlies ?? null,
+    actualPlies: completion?.actualPlies ?? null,
+    mainlineMatches: typeof completion?.mainlineMatches === 'boolean' ? completion.mainlineMatches : null,
     missingEvalCount: completion?.missingEvalCount ?? 0,
     missingInteriorCount: completion?.missingInteriorCount ?? 0,
     whiteAccuracy: completion?.white?.accuracy ?? completion?.snapshot?.white?.accuracy ?? null,
@@ -1876,7 +1896,7 @@ async function runJobTick(jobId) {
           ? 'rate_limited_429'
           : afterDom.domAnalysisInProgress
             ? `dom_in_progress:${afterDom.domInProgressReason || 'unknown'}`
-            : (fetched.completion?.reason || fetched.kind || 'awaiting_api');
+            : formatCompletionRejectReason(fetched);
         const nextLogs = recordPoll('rejected', rejectReason, 0, 0);
         await updateJob(jobId, {
           ...progressPatch,
@@ -1898,7 +1918,7 @@ async function runJobTick(jobId) {
 
       const rejectReason = fetched.rateLimited
         ? 'rate_limited_429'
-        : (fetched.completion?.reason || fetched.kind || 'no_analysis_yet');
+        : formatCompletionRejectReason(fetched);
       const nextLogs = recordPoll('rejected', rejectReason, 0, 0);
       await updateJob(jobId, {
         ...progressPatch,

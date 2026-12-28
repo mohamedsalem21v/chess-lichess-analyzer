@@ -650,40 +650,78 @@ export function isLichessAnalysisComplete(json, fallbackPgn = '') {
   return evaluateLichessAnalysisCompletion(json, fallbackPgn).complete;
 }
 
+function normalizeSanForComparison(san) {
+  return cleanSan(san).replace(/[+#]+$/, '');
+}
+
 /**
  * Evaluate whether an annotated Lichess PGN export (`[%eval]`) covers the entire game,
  * including a full per-ply eval/judgment hash and player accuracy/ACPL snapshot.
+ *
+ * When `expectedPlies` and/or `expectedPgn` from the original game are provided:
+ * - Fails closed (`missing_expected_context`) if neither is supplied.
+ * - Rejects truncated mainlines (`actualPlies < expectedPlies`) and longer mismatches.
+ * - Rejects mismatched mainline move sequences (comparing normalized SANs).
+ * - Requires `[%eval]` on the final ply too, except on a terminal checkmate move (`#`),
+ *   where Lichess may omit the trailing `[%eval]` comment (lichess-org/lila#11207).
  */
-export function evaluateAnnotatedPgnCompletion(parsedPgn, expectedPlies = 0) {
+export function evaluateAnnotatedPgnCompletion(parsedPgn, expectedPlies = 0, expectedPgn = '') {
+  const emptyResult = (reason, extra = {}) => ({
+    complete: false,
+    reason,
+    analyzedPlies: 0,
+    actualPlies: 0,
+    expectedPlies: Math.max(0, Number(expectedPlies) || 0),
+    totalPlies: 0,
+    missingEvalCount: 0,
+    missingInteriorCount: 0,
+    lastEvaluatedIndex: -1,
+    mainlineMatches: false,
+    mismatchIndex: null,
+    expectedSan: null,
+    actualSan: null,
+    missingFinalEvalAllowed: false,
+    depthStats: { hasDepth: false, count: 0, min: null, max: null, avg: null },
+    signature: '',
+    snapshot: null,
+    ...extra,
+  });
+
   if (!parsedPgn || typeof parsedPgn !== 'object' || !Array.isArray(parsedPgn.evalSeries)) {
-    return {
-      complete: false,
-      reason: 'invalid_pgn_analysis',
-      analyzedPlies: 0,
-      totalPlies: 0,
-      missingEvalCount: 0,
-      missingInteriorCount: 0,
-      lastEvaluatedIndex: -1,
-      depthStats: { hasDepth: false, count: 0, min: null, max: null, avg: null },
-      signature: '',
-      snapshot: null,
-    };
+    return emptyResult('invalid_pgn_analysis');
   }
+
   const series = parsedPgn.evalSeries;
-  const totalPlies = Math.max(series.length, expectedPlies || 0);
-  if (totalPlies < 2) {
-    return {
-      complete: false,
-      reason: 'insufficient_moves',
+  const actualPlies = series.length;
+  const expectedMoves =
+    typeof expectedPgn === 'string' && expectedPgn.trim()
+      ? parsePgnMovetext(expectedPgn).moves
+      : [];
+  const numericExpectedPlies =
+    typeof expectedPlies === 'number' && Number.isFinite(expectedPlies) && expectedPlies > 0
+      ? Math.floor(expectedPlies)
+      : 0;
+  const resolvedExpectedPlies = Math.max(numericExpectedPlies, expectedMoves.length);
+  if (resolvedExpectedPlies === 0) {
+    return emptyResult('missing_expected_context', {
       analyzedPlies: parsedPgn.analyzedPlies || 0,
+      actualPlies,
+      expectedPlies: 0,
+      totalPlies: actualPlies,
+    });
+  }
+
+  const totalPlies = Math.max(actualPlies, resolvedExpectedPlies);
+
+  if (totalPlies < 2) {
+    return emptyResult('insufficient_moves', {
+      analyzedPlies: parsedPgn.analyzedPlies || 0,
+      actualPlies,
+      expectedPlies: resolvedExpectedPlies,
       totalPlies,
       missingEvalCount: totalPlies,
       missingInteriorCount: totalPlies,
-      lastEvaluatedIndex: -1,
-      depthStats: { hasDepth: false, count: 0, min: null, max: null, avg: null },
-      signature: '',
-      snapshot: null,
-    };
+    });
   }
 
   const minRequiredPlies = totalPlies - 1;
@@ -763,16 +801,74 @@ export function evaluateAnnotatedPgnCompletion(parsedPgn, expectedPlies = 0) {
     signature,
   };
 
+  let mainlineMatches = true;
+  let mismatchIndex = null;
+  let expectedSan = null;
+  let actualSan = null;
+
+  if (resolvedExpectedPlies > 0 && actualPlies !== resolvedExpectedPlies) {
+    mainlineMatches = false;
+  } else if (expectedMoves.length > 0) {
+    for (let i = 0; i < expectedMoves.length; i += 1) {
+      const exp = normalizeSanForComparison(expectedMoves[i]);
+      const act = normalizeSanForComparison(series[i]?.san || '');
+      if (exp !== act) {
+        mainlineMatches = false;
+        mismatchIndex = i;
+        expectedSan = expectedMoves[i];
+        actualSan = series[i]?.san || null;
+        break;
+      }
+    }
+  }
+
+  const lastEntry = actualPlies > 0 ? series[actualPlies - 1] : null;
+  const lastExpectedMove = expectedMoves.length > 0 ? expectedMoves[expectedMoves.length - 1] : '';
+  const isTerminalCheckmate =
+    /#$/.test(cleanSan(lastEntry?.san || '')) || /#$/.test(cleanSan(lastExpectedMove));
   const tailCovered = lastEvaluatedIndex >= Math.max(0, totalPlies - 2);
-  const complete = analyzedPlies >= minRequiredPlies && missingInteriorCount === 0 && tailCovered;
+
+  let complete = false;
+  let reason = 'incomplete_evals';
+  let missingFinalEvalAllowed = false;
+
+  if (resolvedExpectedPlies > 0 && actualPlies < resolvedExpectedPlies) {
+    reason = 'truncated_mainline';
+  } else if (resolvedExpectedPlies > 0 && actualPlies > resolvedExpectedPlies) {
+    reason = 'move_count_mismatch';
+  } else if (!mainlineMatches) {
+    reason = 'move_sequence_mismatch';
+  } else if (missingInteriorCount > 0) {
+    reason = 'partial_eval_coverage';
+  } else if (missingEvalCount === 0 && analyzedPlies === totalPlies) {
+    complete = true;
+    reason = 'structurally_complete_pgn';
+  } else if (analyzedPlies >= minRequiredPlies && tailCovered) {
+    if (isTerminalCheckmate) {
+      // Documented exception (lichess-org/lila#11207): Lichess omits [%eval] on checkmate moves.
+      complete = true;
+      missingFinalEvalAllowed = true;
+      reason = 'structurally_complete_pgn_terminal_checkmate_no_eval';
+    } else {
+      reason = 'missing_final_eval';
+    }
+  }
+
   return {
     complete,
-    reason: complete ? 'structurally_complete_pgn' : missingInteriorCount > 0 ? 'partial_eval_coverage' : 'incomplete_evals',
+    reason,
     analyzedPlies,
+    actualPlies,
+    expectedPlies: resolvedExpectedPlies,
     totalPlies,
     missingEvalCount,
     missingInteriorCount,
     lastEvaluatedIndex,
+    mainlineMatches,
+    mismatchIndex,
+    expectedSan,
+    actualSan,
+    missingFinalEvalAllowed,
     depthStats,
     evalHash,
     judgmentHash,

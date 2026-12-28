@@ -7,6 +7,7 @@ import {
   extractLichessGameId,
   extractPgnMoves,
   hashString,
+  isLikelySan,
   normalizeResult,
   parsePgnHeaders,
   parsePgnMovetext,
@@ -525,6 +526,13 @@ run('evaluateLichessAnalysisCompletion rejects partial, gapped, and single-side 
 });
 
 run('evaluateAnnotatedPgnCompletion rejects partial [%eval] PGNs', () => {
+  const original6 = `
+[White "A"]
+[Black "B"]
+[Result "1-0"]
+
+1. e4 e5 2. Nf3 Nc6 3. Bc4 Nf6 1-0
+`;
   const partialPgn = `
 [White "A"]
 [Black "B"]
@@ -534,7 +542,7 @@ run('evaluateAnnotatedPgnCompletion rejects partial [%eval] PGNs', () => {
 `;
   const parsedPartial = parseLichessAnnotatedPgn(partialPgn);
   assert(parsedPartial !== null, 'parser reads available evals');
-  const compPartial = evaluateAnnotatedPgnCompletion(parsedPartial);
+  const compPartial = evaluateAnnotatedPgnCompletion(parsedPartial, 6, original6);
   assert(!compPartial.complete, 'rejects PGN with only 2/6 evals');
 
   const fullPgn = `
@@ -542,11 +550,11 @@ run('evaluateAnnotatedPgnCompletion rejects partial [%eval] PGNs', () => {
 [Black "B"]
 [Result "1-0"]
 
-1. e4 { [%eval 0.20] } 1... e5 { [%eval 0.25] } 2. Nf3 { [%eval 0.15] } 2... Nc6 { [%eval 0.10] } 3. Bc4 { [%eval 0.30] } 3... Nf6 1-0
+1. e4 { [%eval 0.20] } 1... e5 { [%eval 0.25] } 2. Nf3 { [%eval 0.15] } 2... Nc6 { [%eval 0.10] } 3. Bc4 { [%eval 0.30] } 3... Nf6 { [%eval 0.22] } 1-0
 `;
   const parsedFull = parseLichessAnnotatedPgn(fullPgn);
-  const compFull = evaluateAnnotatedPgnCompletion(parsedFull);
-  assert(compFull.complete, 'accepts PGN covering N-1 plies with no interior gaps');
+  const compFull = evaluateAnnotatedPgnCompletion(parsedFull, 6, original6);
+  assert(compFull.complete, 'accepts PGN covering all 6/6 plies matching original game');
 });
 
 run('getOwnedTabIdsForJob returns all owned tabs for a job and excludes foreign tabs', () => {
@@ -670,6 +678,222 @@ run('compareAnalysisSnapshots catches interior eval changes, depth increases, an
   });
   assert(topLevelAcc.complete && topLevelAcc.hasBothAccuracy, 'supports top-level players.{color}.accuracy');
   assertEqual(topLevelAcc.white.accuracy, 92.4, 'reads top-level White accuracy');
+});
+
+run('evaluateAnnotatedPgnCompletion rejects truncated, mismatched, and non-terminal missing-final-eval PGNs', () => {
+  const original10 = `[Event "Live"]
+[White "Alice"]
+[Black "Bob"]
+[Result "1-0"]
+
+1. e4 e5 2. Nf3 Nc6 3. Bc4 Nf6 4. d3 Bc5 5. c3 d6 1-0
+`;
+  const truncated4 = `[Event "Imported game"]
+[White "Alice"]
+[Black "Bob"]
+[Result "1-0"]
+
+1. e4 { [%eval 0.20] } 1... e5 { [%eval 0.25] } 2. Nf3 { [%eval 0.15] } 2... Nc6 { [%eval 0.10] } 1-0
+`;
+  const truncated9 = `[Event "Imported game"]
+[White "Alice"]
+[Black "Bob"]
+[Result "1-0"]
+
+1. e4 { [%eval 0.20] } 1... e5 { [%eval 0.25] } 2. Nf3 { [%eval 0.15] } 2... Nc6 { [%eval 0.10] }
+3. Bc4 { [%eval 0.30] } 3... Nf6 { [%eval 0.28] } 4. d3 { [%eval 0.12] } 4... Bc5 { [%eval 0.18] }
+5. c3 { [%eval 0.22] } 1-0
+`;
+  const longer11 = `[Event "Imported game"]
+[White "Alice"]
+[Black "Bob"]
+[Result "1-0"]
+
+1. e4 { [%eval 0.20] } 1... e5 { [%eval 0.25] } 2. Nf3 { [%eval 0.15] } 2... Nc6 { [%eval 0.10] }
+3. Bc4 { [%eval 0.30] } 3... Nf6 { [%eval 0.28] } 4. d3 { [%eval 0.12] } 4... Bc5 { [%eval 0.18] }
+5. c3 { [%eval 0.22] } 5... d6 { [%eval 0.24] } 6. O-O { [%eval 0.31] } 1-0
+`;
+  const different10 = `[Event "Imported game"]
+[White "Alice"]
+[Black "Bob"]
+[Result "1-0"]
+
+1. e4 { [%eval 0.20] } 1... c5 { [%eval 0.30] } 2. Nf3 { [%eval 0.25] } 2... Nc6 { [%eval 0.20] }
+3. Bc4 { [%eval 0.15] } 3... Nf6 { [%eval 0.18] } 4. d3 { [%eval 0.10] } 4... Bc5 { [%eval 0.14] }
+5. c3 { [%eval 0.22] } 5... d6 { [%eval 0.24] } 1-0
+`;
+  const missingFinalEval10 = `[Event "Imported game"]
+[White "Alice"]
+[Black "Bob"]
+[Result "1-0"]
+
+1. e4 { [%eval 0.20] } 1... e5 { [%eval 0.25] } 2. Nf3 { [%eval 0.15] } 2... Nc6 { [%eval 0.10] }
+3. Bc4 { [%eval 0.30] } 3... Nf6 { [%eval 0.28] } 4. d3 { [%eval 0.12] } 4... Bc5 { [%eval 0.18] }
+5. c3 { [%eval 0.22] } 5... d6 1-0
+`;
+  const complete10 = `[Event "Imported game"]
+[White "Alice"]
+[Black "Bob"]
+[Result "1-0"]
+
+1. e4 { [%eval 0.20] } 1... e5 { [%eval 0.25] } 2. Nf3 { [%eval 0.15] } 2... Nc6 { [%eval 0.10] }
+3. Bc4 { [%eval 0.30] } 3... Nf6 { [%eval 0.28] } 4. d3 { [%eval 0.12] } 4... Bc5 { [%eval 0.18] }
+5. c3 { [%eval 0.22] } 5... d6 { [%eval 0.24] } 1-0
+`;
+
+  const resTrunc4 = evaluateAnnotatedPgnCompletion(parseLichessAnnotatedPgn(truncated4), 10, original10);
+  assert(!resTrunc4.complete, 'rejects 4-ply annotated PGN for 10-ply original game');
+  assertEqual(resTrunc4.reason, 'truncated_mainline', 'flags truncated_mainline for 4/10');
+  assertEqual(resTrunc4.actualPlies, 4, 'reports actualPlies=4');
+  assertEqual(resTrunc4.expectedPlies, 10, 'reports expectedPlies=10');
+  assertEqual(resTrunc4.totalPlies, 10, 'reports totalPlies=10');
+  assertEqual(resTrunc4.mainlineMatches, false, 'reports mainlineMatches=false');
+
+  const resTrunc9 = evaluateAnnotatedPgnCompletion(parseLichessAnnotatedPgn(truncated9), 10, original10);
+  assert(!resTrunc9.complete, 'rejects 9-ply annotated PGN missing final move from 10-ply game');
+  assertEqual(resTrunc9.reason, 'truncated_mainline', 'flags truncated_mainline for 9/10');
+  assertEqual(resTrunc9.actualPlies, 9, 'reports actualPlies=9');
+
+  const resLong11 = evaluateAnnotatedPgnCompletion(parseLichessAnnotatedPgn(longer11), 10, original10);
+  assert(!resLong11.complete, 'rejects 11-ply annotated PGN for 10-ply game');
+  assertEqual(resLong11.reason, 'move_count_mismatch', 'flags move_count_mismatch for 11/10');
+
+  const resDiff = evaluateAnnotatedPgnCompletion(parseLichessAnnotatedPgn(different10), 10, original10);
+  assert(!resDiff.complete, 'rejects 10-ply PGN with different move sequence');
+  assertEqual(resDiff.reason, 'move_sequence_mismatch', 'flags move_sequence_mismatch');
+  assertEqual(resDiff.mismatchIndex, 1, 'reports first differing ply index');
+  assertEqual(resDiff.expectedSan, 'e5', 'reports expected SAN');
+  assertEqual(resDiff.actualSan, 'c5', 'reports actual SAN');
+
+  const resNoFinalEval = evaluateAnnotatedPgnCompletion(parseLichessAnnotatedPgn(missingFinalEval10), 10, original10);
+  assert(!resNoFinalEval.complete, 'rejects non-checkmate 10-ply PGN missing final [%eval]');
+  assertEqual(resNoFinalEval.reason, 'missing_final_eval', 'flags missing_final_eval for non-checkmate ending');
+  assertEqual(resNoFinalEval.missingFinalEvalAllowed, false, 'does not allow missing final eval on non-checkmate');
+
+  const resFull10 = evaluateAnnotatedPgnCompletion(parseLichessAnnotatedPgn(complete10), 10, original10);
+  assert(resFull10.complete, 'accepts complete 10-ply annotated PGN matching original game');
+  assertEqual(resFull10.reason, 'structurally_complete_pgn', 'reports structurally_complete_pgn');
+  assertEqual(resFull10.mainlineMatches, true, 'reports mainlineMatches=true');
+
+  // Documented exception (lichess-org/lila#11207): terminal checkmate move may omit [%eval].
+  const originalMate7 = `[Event "Live"]
+[White "Alice"]
+[Black "Bob"]
+[Result "1-0"]
+
+1. e4 e5 2. Qh5 Nc6 3. Bc4 Nf6 4. Qxf7# 1-0
+`;
+  const mateNoFinalEval7 = `[Event "Imported game"]
+[White "Alice"]
+[Black "Bob"]
+[Result "1-0"]
+
+1. e4 { [%eval 0.20] } 1... e5 { [%eval 0.25] } 2. Qh5 { [%eval 0.00] } 2... Nc6 { [%eval 0.05] }
+3. Bc4 { [%eval -0.05] } 3... Nf6?? { [%eval #1] Blunder. g6 was best. } 4. Qxf7# 1-0
+`;
+  const resMate = evaluateAnnotatedPgnCompletion(parseLichessAnnotatedPgn(mateNoFinalEval7), 7, originalMate7);
+  assert(resMate.complete, 'accepts full 7-ply checkmate PGN when only terminal checkmate [%eval] is omitted');
+  assertEqual(resMate.reason, 'structurally_complete_pgn_terminal_checkmate_no_eval', 'documents terminal checkmate exception reason');
+  assertEqual(resMate.missingFinalEvalAllowed, true, 'marks missingFinalEvalAllowed=true');
+
+  // Truncated checkmate PGN (6/7 missing Qxf7#) must still be rejected.
+  const mateTruncated6 = `[Event "Imported game"]
+[White "Alice"]
+[Black "Bob"]
+[Result "1-0"]
+
+1. e4 { [%eval 0.20] } 1... e5 { [%eval 0.25] } 2. Qh5 { [%eval 0.00] } 2... Nc6 { [%eval 0.05] }
+3. Bc4 { [%eval -0.05] } 3... Nf6?? { [%eval #1] } 1-0
+`;
+  const resMateTrunc = evaluateAnnotatedPgnCompletion(parseLichessAnnotatedPgn(mateTruncated6), 7, originalMate7);
+  assert(!resMateTrunc.complete, 'rejects 6-ply PGN missing terminal checkmate move');
+  assertEqual(resMateTrunc.reason, 'truncated_mainline', 'flags truncated_mainline when checkmate move itself is missing');
+});
+
+run('evaluateAnnotatedPgnCompletion fails closed when original game context is missing', () => {
+  const fullPgn = `[Event "Imported game"]
+[White "Alice"]
+[Black "Bob"]
+[Result "1-0"]
+
+1. e4 { [%eval 0.20] } 1... e5 { [%eval 0.25] } 2. Nf3 { [%eval 0.15] } 2... Nc6 { [%eval 0.10] } 1-0
+`;
+  const nMinusOnePgn = `[Event "Imported game"]
+[White "Alice"]
+[Black "Bob"]
+[Result "1-0"]
+
+1. e4 { [%eval 0.20] } 1... e5 { [%eval 0.25] } 2. Nf3 { [%eval 0.15] } 2... Nc6 1-0
+`;
+  const parsedFull = parseLichessAnnotatedPgn(fullPgn);
+  const parsedNMinusOne = parseLichessAnnotatedPgn(nMinusOnePgn);
+
+  for (const [label, res] of [
+    ['omitted args', evaluateAnnotatedPgnCompletion(parsedFull)],
+    ['zero and empty PGN', evaluateAnnotatedPgnCompletion(parsedFull, 0, '')],
+    ['NaN and whitespace PGN', evaluateAnnotatedPgnCompletion(parsedFull, NaN, '   ')],
+    ['N-1 PGN with no context', evaluateAnnotatedPgnCompletion(parsedNMinusOne)],
+  ]) {
+    assert(!res.complete, `fails closed for ${label}`);
+    assertEqual(res.reason, 'missing_expected_context', `reports missing_expected_context for ${label}`);
+    assertEqual(res.mainlineMatches, false, `mainlineMatches=false for ${label}`);
+    assertEqual(res.snapshot, null, `snapshot=null for ${label}`);
+  }
+});
+
+run('SAN parsing and comparison handle castling, promotions, disambiguation, and check/mate', () => {
+  assert(isLikelySan('O-O'), 'accepts O-O');
+  assert(isLikelySan('O-O-O'), 'accepts O-O-O');
+  assert(isLikelySan('O-O+'), 'accepts O-O+');
+  assert(isLikelySan('O-O#'), 'accepts O-O#');
+  assert(isLikelySan('O-O-O+'), 'accepts O-O-O+');
+  assert(isLikelySan('O-O-O#'), 'accepts O-O-O#');
+  assert(isLikelySan('0-0-0#?!'), 'accepts 0-0-0#?!');
+  assert(isLikelySan('exd8=Q+'), 'accepts promotion capture check');
+  assert(isLikelySan('Qh4xe1#'), 'accepts double-disambiguated capture mate');
+
+  const original = `[White "A"]
+[Black "B"]
+[Result "1-0"]
+
+1. 0-0 0-0-0+ 2. Nbd2 R1a3 3. Qh4xe1 exd8=Q+ 4. O-O-O# 1-0
+`;
+  // Same moves with O-O/O-O-O notation and toggled check/mate suffixes should match.
+  const annotatedSame = `[White "A"]
+[Black "B"]
+[Result "1-0"]
+
+1. O-O { [%eval 0.1] } 1... O-O-O { [%eval 0.2] } 2. Nbd2 { [%eval 0.0] } 2... R1a3 { [%eval 0.3] }
+3. Qh4xe1+ { [%eval 0.4] } 3... exd8=Q { [%eval -0.5] } 4. O-O-O# { [%eval #0] } 1-0
+`;
+  const parsedSame = parseLichessAnnotatedPgn(annotatedSame);
+  assertEqual(parsedSame.evalSeries.length, 7, 'parses all 7 SAN moves including castling checks/mate');
+  const okSame = evaluateAnnotatedPgnCompletion(parsedSame, 7, original);
+  assert(okSame.complete, 'matches castling, promotion, disambiguated, and check/mate notation');
+
+  // Changing promotion piece (exd8=Q -> exd8=N) must fail.
+  const badPromo = annotatedSame.replace('exd8=Q', 'exd8=N');
+  const resPromo = evaluateAnnotatedPgnCompletion(parseLichessAnnotatedPgn(badPromo), 7, original);
+  assert(!resPromo.complete && resPromo.reason === 'move_sequence_mismatch', 'rejects promotion piece mismatch');
+  assertEqual(resPromo.mismatchIndex, 5, 'reports promotion mismatch index');
+
+  // Changing file disambiguation (Nbd2 -> Nfd2) must fail.
+  const badFileDis = annotatedSame.replace('Nbd2', 'Nfd2');
+  const resFileDis = evaluateAnnotatedPgnCompletion(parseLichessAnnotatedPgn(badFileDis), 7, original);
+  assert(!resFileDis.complete && resFileDis.reason === 'move_sequence_mismatch', 'rejects file disambiguation mismatch');
+  assertEqual(resFileDis.mismatchIndex, 2, 'reports file disambiguation mismatch index');
+
+  // Changing rank disambiguation (R1a3 -> R8a3) must fail.
+  const badRankDis = annotatedSame.replace('R1a3', 'R8a3');
+  const resRankDis = evaluateAnnotatedPgnCompletion(parseLichessAnnotatedPgn(badRankDis), 7, original);
+  assert(!resRankDis.complete && resRankDis.reason === 'move_sequence_mismatch', 'rejects rank disambiguation mismatch');
+  assertEqual(resRankDis.mismatchIndex, 3, 'reports rank disambiguation mismatch index');
+
+  // Checkmate castling move (4. O-O-O#) omitting only its terminal [%eval] follows documented exception.
+  const mateCastleNoEval = annotatedSame.replace('4. O-O-O# { [%eval #0] }', '4. O-O-O#');
+  const resCastleMate = evaluateAnnotatedPgnCompletion(parseLichessAnnotatedPgn(mateCastleNoEval), 7, original);
+  assert(resCastleMate.complete && resCastleMate.missingFinalEvalAllowed, 'allows omitted terminal [%eval] on O-O-O#');
+  assertEqual(resCastleMate.reason, 'structurally_complete_pgn_terminal_checkmate_no_eval', 'uses terminal checkmate exception reason');
 });
 
 print(`\nTotal assertions passed: ${passed}, failed: ${failed}`);

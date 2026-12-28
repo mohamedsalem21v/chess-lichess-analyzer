@@ -115,7 +115,7 @@ export function cleanSan(token) {
 export function isLikelySan(token) {
   const san = cleanSan(token);
   if (!san) return false;
-  return /^(?:O-O(?:-O)?|[KQRBN]?[a-h]?[1-8]?x?[a-h][1-8](?:=[QRBN])?[+#]?)$/.test(san);
+  return /^(?:O-O(?:-O)?|[KQRBN]?[a-h]?[1-8]?x?[a-h][1-8](?:=[QRBN])?)[+#]?$/.test(san);
 }
 
 /**

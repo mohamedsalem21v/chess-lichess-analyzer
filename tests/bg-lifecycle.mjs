@@ -822,6 +822,209 @@ assert(!tabs.has(tab10), 'closes tab after DOM indicator disappears and analysis
   assertEqual(queryDom().analysisInProgress, false, 'hidden .future-game-analysis banner does NOT block');
 }
 
+// --- Regression Test 15: Exact QA defect — 10-ply game with stable truncated 4-ply annotated PGN ---
+{
+  const original10Pgn = `[Event "Live"]
+[Site "https://www.chess.com/game/live/9300"]
+[White "Alice"]
+[Black "Bob"]
+[Result "1-0"]
+
+1. e4 e5 2. Nf3 Nc6 3. Bc4 Nf6 4. d3 Bc5 5. c3 d6 1-0
+`;
+  const truncated4Pgn = `[Event "Imported game"]
+[Site "https://lichess.org/Trunc004"]
+[White "Alice"]
+[Black "Bob"]
+[Result "1-0"]
+
+1. e4 { [%eval 0.20] } 1... e5 { [%eval 0.25] } 2. Nf3 { [%eval 0.15] } 2... Nc6 { [%eval 0.10] } 1-0
+`;
+
+  const startRes11 = await sendMsg({
+    type: 'START_ANALYSIS',
+    sourceGameId: '9300',
+    sourceUrl: 'https://www.chess.com/game/live/9300',
+    pgn: original10Pgn,
+    userColor: 'white',
+  }, tabs.get(10));
+  const jobId11 = startRes11.job.jobId;
+  const tab11 = startRes11.job.tabId;
+  tabs.get(tab11).url = 'https://lichess.org/Trunc004';
+  for (const fn of listeners.tabsOnUpdated) {
+    await fn(tab11, { url: 'https://lichess.org/Trunc004', status: 'complete' }, tabs.get(tab11));
+  }
+
+  setApiResponse(null, { allowWebJson: false, allowIds: false, allowPgn: true, pgnText: truncated4Pgn });
+  // Poll 24 times spanning > 160s so 'pgn' returns the identical 4-ply PGN 6 separate times.
+  for (let i = 0; i < 24; i += 1) {
+    await fireAlarm(jobId11, 7_000);
+  }
+
+  const midJob11 = storage.jobsById[jobId11];
+  assertEqual(midJob11.status, 'analyzing', 'QA repro: stable 4-ply PGN for 10-ply game is NEVER marked completed');
+  assertEqual(midJob11.pendingPgnCandidate, null, 'QA repro: truncated PGN never accumulates stability candidate');
+  assertEqual((await sendMsg({ type: 'GET_STATE' })).activeJob.result, null, 'QA repro: GET_STATE exposes null result');
+  const truncLogs = midJob11.pollLogs.filter((l) => l.source === 'pgn' && l.reason === 'truncated_mainline:4/10');
+  assert(truncLogs.length >= 5, `QA repro: logs truncated_mainline:4/10 rejection across repeated PGN polls (got ${truncLogs.length})`);
+  assertEqual(truncLogs[0].expectedPlies, 10, 'QA repro: diagnostic log records expectedPlies=10');
+  assertEqual(truncLogs[0].actualPlies, 4, 'QA repro: diagnostic log records actualPlies=4');
+  assertEqual(truncLogs[0].mainlineMatches, false, 'QA repro: diagnostic log records mainlineMatches=false');
+
+  // Timeout behavior preserved: advances cleanly to error with last seen progress (4/10).
+  await fireAlarm(jobId11, 200_000);
+  assertEqual(storage.jobsById[jobId11].status, 'error', 'QA repro: truncated PGN job times out cleanly to error');
+  assertEqual(storage.jobsById[jobId11].result, null, 'QA repro: timed-out truncated job exposes null result');
+  assert(
+    storage.jobsById[jobId11].error.includes('4/10 moves evaluated'),
+    'QA repro: timeout error reports 4/10 moves evaluated'
+  );
+}
+
+// --- Regression Test 16: 10-ply PGN rejects 9/10 & missing final eval, then accepts matching 10/10 ---
+{
+  const original10Pgn = `[Event "Live"]
+[Site "https://www.chess.com/game/live/9400"]
+[White "Alice"]
+[Black "Bob"]
+[Result "1-0"]
+
+1. e4 e5 2. Nf3 Nc6 3. Bc4 Nf6 4. d3 Bc5 5. c3 d6 1-0
+`;
+  const truncated9Pgn = `[Event "Imported game"]
+[Site "https://lichess.org/Full0010"]
+[White "Alice"]
+[Black "Bob"]
+[Result "1-0"]
+
+1. e4 { [%eval 0.20] } 1... e5 { [%eval 0.25] } 2. Nf3 { [%eval 0.15] } 2... Nc6 { [%eval 0.10] }
+3. Bc4 { [%eval 0.30] } 3... Nf6 { [%eval 0.28] } 4. d3 { [%eval 0.12] } 4... Bc5 { [%eval 0.18] }
+5. c3 { [%eval 0.22] } 1-0
+`;
+  const missingFinalEval10Pgn = `[Event "Imported game"]
+[Site "https://lichess.org/Full0010"]
+[White "Alice"]
+[Black "Bob"]
+[Result "1-0"]
+
+1. e4 { [%eval 0.20] } 1... e5 { [%eval 0.25] } 2. Nf3 { [%eval 0.15] } 2... Nc6 { [%eval 0.10] }
+3. Bc4 { [%eval 0.30] } 3... Nf6 { [%eval 0.28] } 4. d3 { [%eval 0.12] } 4... Bc5 { [%eval 0.18] }
+5. c3 { [%eval 0.22] } 5... d6 1-0
+`;
+  const complete10Pgn = `[Event "Imported game"]
+[Site "https://lichess.org/Full0010"]
+[White "Alice"]
+[Black "Bob"]
+[Result "1-0"]
+
+1. e4 { [%eval 0.20] } 1... e5 { [%eval 0.25] } 2. Nf3 { [%eval 0.15] } 2... Nc6 { [%eval 0.10] }
+3. Bc4 { [%eval 0.30] } 3... Nf6 { [%eval 0.28] } 4. d3 { [%eval 0.12] } 4... Bc5 { [%eval 0.18] }
+5. c3 { [%eval 0.22] } 5... d6 { [%eval 0.24] } 1-0
+`;
+
+  const startRes12 = await sendMsg({
+    type: 'START_ANALYSIS',
+    sourceGameId: '9400',
+    sourceUrl: 'https://www.chess.com/game/live/9400',
+    pgn: original10Pgn,
+    userColor: 'white',
+  }, tabs.get(10));
+  const jobId12 = startRes12.job.jobId;
+  const tab12 = startRes12.job.tabId;
+  tabs.get(tab12).url = 'https://lichess.org/Full0010';
+  for (const fn of listeners.tabsOnUpdated) {
+    await fn(tab12, { url: 'https://lichess.org/Full0010', status: 'complete' }, tabs.get(tab12));
+  }
+
+  // Attempts 1..4: 9/10 missing final move -> rejected on attempt 4 ('pgn').
+  setApiResponse(null, { allowWebJson: false, allowIds: false, allowPgn: true, pgnText: truncated9Pgn });
+  for (let i = 0; i < 4; i += 1) await fireAlarm(jobId12, 4_000);
+  assertEqual(storage.jobsById[jobId12].status, 'analyzing', '9/10 PGN missing final move stays analyzing');
+  assert(
+    storage.jobsById[jobId12].pollLogs.some((l) => l.source === 'pgn' && l.reason === 'truncated_mainline:9/10'),
+    'logs truncated_mainline:9/10 when final move is dropped from PGN'
+  );
+
+  // Attempts 5..8: 10/10 moves present, non-checkmate final move missing [%eval] -> rejected on attempt 8 ('pgn').
+  setApiResponse(null, { allowWebJson: false, allowIds: false, allowPgn: true, pgnText: missingFinalEval10Pgn });
+  for (let i = 0; i < 4; i += 1) await fireAlarm(jobId12, 4_000);
+  assertEqual(storage.jobsById[jobId12].status, 'analyzing', '10/10 non-checkmate PGN missing final [%eval] stays analyzing');
+  assert(
+    storage.jobsById[jobId12].pollLogs.some((l) => l.source === 'pgn' && l.reason === 'missing_final_eval:9/10'),
+    'logs missing_final_eval:9/10 when non-checkmate final move lacks [%eval]'
+  );
+
+  // Attempts 9..12: full matching 10/10 PGN -> picked up on attempt 12 ('pgn'), pins, confirms >= 4 polls & >= 30s!
+  setApiResponse(null, { allowWebJson: false, allowIds: false, allowPgn: true, pgnText: complete10Pgn });
+  for (let i = 0; i < 4; i += 1) await fireAlarm(jobId12, 4_000); // attempt 12 -> 1/4
+  assertEqual(storage.jobsById[jobId12].pendingPgnCandidate?.source, 'pgn', 'complete 10/10 PGN starts confirmation pinned to pgn');
+  await fireAlarm(jobId12, 7_000); // 2/4 (7s)
+  await fireAlarm(jobId12, 7_000); // 3/4 (14s)
+  await fireAlarm(jobId12, 7_000); // 4/4 (21s < 30s)
+  assertEqual(storage.jobsById[jobId12].status, 'analyzing', 'complete 10/10 PGN still enforces 30s grace');
+  await fireAlarm(jobId12, 7_000); // 5/4 (28s < 30s)
+  await fireAlarm(jobId12, 7_000); // 6/4 (35s >= 30s) -> FINALIZE!
+  assertEqual(storage.jobsById[jobId12].status, 'completed', 'complete matching 10/10 PGN finalizes cleanly');
+  assertEqual(storage.jobsById[jobId12].finalizationReport.completionPath, 'pgn_complete_stable_fallback', 'uses pgn_complete_stable_fallback');
+  assertEqual(storage.jobsById[jobId12].result.totalMoves, 10, 'completed result contains all 10 plies');
+  assert(!tabs.has(tab12), 'closes tab after matching 10/10 PGN completion');
+}
+
+// --- Regression Test 17: Corrupted persisted job with missing original PGN fails closed ---
+{
+  const orphanPgnJobId = 'job-missing-pgn-ctx';
+  const orphanTabId = 889;
+  const orphanGameId = 'NoCtx001';
+  const validLooking4Pgn = `[Event "Imported game"]
+[Site "https://lichess.org/${orphanGameId}"]
+[White "Alice"]
+[Black "Bob"]
+[Result "1-0"]
+
+1. e4 { [%eval 0.20] } 1... e5 { [%eval 0.25] } 2. Nf3 { [%eval 0.15] } 2... Nc6 { [%eval 0.10] } 1-0
+`;
+  tabs.set(orphanTabId, { id: orphanTabId, windowId: 1, url: `https://lichess.org/${orphanGameId}`, active: false, status: 'complete' });
+  domMockByTab.set(orphanTabId, { lichessGameId: orphanGameId, analysisInProgress: false });
+  storage.ownedTabs[String(orphanTabId)] = { jobId: orphanPgnJobId, createdAt: fakeNow - 10_000, userVisited: false, role: 'paste' };
+  storage.tabToJobId[String(orphanTabId)] = orphanPgnJobId;
+  storage.jobsById[orphanPgnJobId] = {
+    jobId: orphanPgnJobId,
+    dedupeKey: 'chesscom:9500',
+    sourceGameId: '9500',
+    pgn: '',
+    players: { white: 'Alice', black: 'Bob' },
+    userColor: 'white',
+    status: 'analyzing',
+    statusMessage: 'Analyzing...',
+    createdAt: fakeNow - 10_000,
+    updatedAt: fakeNow - 4_000,
+    analysisStartedAt: fakeNow - 8_000,
+    nextPollAt: fakeNow - 1,
+    pollAttempts: 3, // Next poll (attempt 4) hits 'pgn'
+    lichessGameId: orphanGameId,
+    lichessUrl: `https://lichess.org/${orphanGameId}`,
+    tabId: orphanTabId,
+    ownedTabIds: [orphanTabId],
+    tabOwnedByExtension: true,
+    domAnalysisInProgress: false,
+    pendingApiCandidate: null,
+    pendingPgnCandidate: null,
+    pollLogs: [],
+    accuracyHistory: [],
+  };
+  setApiResponse(null, { allowWebJson: false, allowIds: false, allowPgn: true, pgnText: validLooking4Pgn });
+  await fireAlarm(orphanPgnJobId, 4_000);
+  const orphanJob = storage.jobsById[orphanPgnJobId];
+  assertEqual(orphanJob.status, 'analyzing', 'missing original PGN context never finalizes via PGN fallback');
+  assertEqual(orphanJob.pendingPgnCandidate, null, 'missing original PGN context sets no stability candidate');
+  assert(
+    orphanJob.pollLogs.some((l) => l.source === 'pgn' && l.reason === 'missing_expected_context'),
+    'logs missing_expected_context when persisted job.pgn is empty'
+  );
+  // Cancel cleanly so no stray active job remains.
+  await sendMsg({ type: 'CANCEL_JOB', jobId: orphanPgnJobId });
+}
+
 if (canRestoreInfo) console.info = origInfo;
 print(`\nBG LIFECYCLE PASS — assertions passed: ${passed}, failed: ${failed}`);
 if (failed > 0) throw new Error(`${failed} failed`);
