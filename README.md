@@ -22,6 +22,7 @@ A Manifest V3 browser extension (Chrome / Edge / Brave) that automatically detec
 - **Strict completion gating & MV3 reliability**:
   - Persists active jobs and owned tab IDs in `chrome.storage.local` with `chrome.alarms` recovery so jobs survive service worker suspension.
   - Polls Lichess one request per tick with progressive backoff (`4s → 5.5s → 7.5s → 10s → 14s`, `20s` on HTTP 429) across `/game/export/{id}` (JSON), `/api/games/export/_ids` (NDJSON), `/game/export/{id}?pgnInJson=true`, and annotated `[%eval]` PGN, plus `.advice-summary` DOM fallback. While confirming stability, it pins to the same endpoint that produced the candidate so consecutive snapshots compare like-for-like fields without oscillating.
+  - Validates annotated PGN fallbacks against the original Chess.com game's exact ply count and normalized SAN mainline (failing closed if original game context is missing), rejecting truncated or mismatched responses.
   - Checks visible live DOM in-progress indicators first (ignoring hidden elements, `.eval-gauge`/`.ceval`, and unrelated panel text), hashes every ply's `eval`/`mate`, `depth`, `best`, `variation`, and `judgment`, tracks both players' accuracies and ACPL across polls, and keeps polling if anything changes.
   - Keeps partial/unfinalized results hidden from the overlay and popup until completion is confirmed.
 - **Rich results UI (draggable Shadow DOM overlay on Chess.com + popup dashboard)**:
@@ -43,7 +44,7 @@ A Manifest V3 browser extension (Chrome / Edge / Brave) that automatically detec
 2. The background service worker creates a temporary background tab at `https://lichess.org/paste` (`active: false`), marks it owned, and submits the PGN with **"Request a computer analysis"** enabled.
 3. Once redirected to `https://lichess.org/{gameId}`, the worker polls Lichess until analysis is confirmed complete:
    - **Complete JSON API export**: both players have finite `acpl`, counts, and `accuracy`, at least `N - 1` plies have numeric `eval`/`mate` with zero interior gaps, live DOM does **not** report in-progress, and **≥ 3 consecutive identical polls spanning ≥ 20 seconds** match.
-   - **Near-complete JSON / annotated PGN fallback**: requires **≥ 4 consecutive identical polls spanning ≥ 30 seconds**.
+   - **Near-complete JSON / annotated PGN fallback**: requires **≥ 4 consecutive identical polls spanning ≥ 30 seconds**. Annotated PGNs must match the original game's ply count and mainline SAN sequence with `[%eval]` on every ply (except the terminal checkmate move `#`, where Lichess may omit `[%eval]`).
    - **Last-resort DOM summary fallback**: requires both players complete, no in-progress indicator, **≥ 8 API retries**, **≥ 60 seconds** since first capture, and **≥ 3 unchanged polls spanning ≥ 20 seconds**.
    - Timeout is **5 minutes** (`error` status with last-seen progress; never silently marked complete).
 4. Final results are saved to history/cache and pushed to the Chess.com overlay, popup, and toolbar badge.
@@ -103,7 +104,9 @@ chess-lichess-analyzer/
 │   └── popup.js                # Popup UI logic and diagnostics export
 ├── icons/                      # 16, 32, 48, 128 px PNG icons
 └── tests/
-    ├── run-tests.mjs           # Unit tests for PGN, analysis parsing, diffing, and tab lifecycle
+    ├── fixtures/
+    │   └── lichess-accuracy-fixtures.js # Captured offline Lichess JSON/PGN parity fixtures
+    ├── run-tests.mjs           # Unit & offline parity tests (PGN, parser, accuracy, lifecycle)
     └── bg-lifecycle.mjs        # Mocked MV3 service worker lifecycle & regression tests
 ```
 
@@ -129,7 +132,8 @@ gjs -m tests/bg-lifecycle.mjs
 
 - **CAPTCHA / login prompt**: Lichess requires an authenticated session for server-side analysis and may occasionally show a verification check. The extension leaves that tab open and shows a notification — click the notification (or **Open Lichess Tab**) to complete it directly.
 - **No official `analysisComplete` flag**: Lichess's export API does not expose a definitive completion boolean (and standard `/game/export/{id}` responses typically omit per-ply `depth`, though `depth` is tracked whenever present). Completion is therefore inferred using structural completeness + live DOM busy checks + multi-poll eval/depth/accuracy stability with minimum grace windows.
-- **Accuracy source**: Official Lichess server accuracy/ACPL values are displayed whenever returned. If a fallback path only provides per-move `[%eval]` tags, accuracy is estimated using Lichess's published win%-drop formula.
+- **Accuracy source & derived parity**: Official Lichess server accuracy/ACPL values are displayed whenever returned. When a fallback path only provides per-move `[%eval]` tags, derived Accuracy and ACPL match Lichess's open-source formulas (`AccuracyPercent.scala`, `AccuracyCP.scala`, `Maths.scala`, `eval.scala`): `mate: 0` resolved from mover perspective, non-zero mate at `±1000 cp`, `+1` move-accuracy uncertainty bonus, sliding-window population std-dev volatility weighting, `Math.max(1, v)` applied only inside the harmonic mean, and per-eval `±1000 cp` clamping before subtraction (max `2000 cp` loss). Missing interior evaluations are excluded instead of reusing stale evaluations.
+- **Judgment inference & provenance**: PGN fallback judgments mirror Lichess's `Advice.scala` (`CpAdvice` using raw unclamped `winningChances(cp)` with `0.3 / 0.2 / 0.1` thresholds, plus `MateAdvice` using `±999 / ±700 cp`). Because plain `[%eval]` PGN exports omit `info.hasVariation`, locally inferred judgments are tagged `judgmentSource: 'inferred'` (and labeled `(inferred)` in copied summaries) to distinguish them from `'official'` Lichess annotations.
 - **Game not detected on Chess.com**: If Chess.com updates its UI, click the extension icon → **Analyze Current Chess.com Game** (which also tries the Share → PGN dialog), or paste the PGN manually in the popup.
 - **Debugging early/late results**: Use **Settings → Copy Latest Diagnostic Log** to inspect each poll's source, eval coverage, depths, accuracy history, DOM in-progress reason, and exact accept/reject decision.
 - **Older Chromium alarm clamping**: Chrome 109–119 clamps `chrome.alarms` below 1 minute to 1 minute while the service worker sleeps (Chrome 120+ honors 30s alarms).
