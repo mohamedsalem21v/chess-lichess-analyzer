@@ -16,41 +16,81 @@ function clamp(num, min, max) {
 }
 
 /**
- * Lichess open-source win probability formula (0..100 from White's perspective).
+ * Lichess open-source raw winning chances in [-1, +1] (scalachess WinPercent.winningChances).
+ * Intentionally does NOT clamp cp to ±1000 so CpAdvice matches Advice.scala on large evals.
  */
-export function cpToWinPercent(cp) {
-  const clamped = clamp(cp, -1000, 1000);
-  return 50 + 50 * (2 / (1 + Math.exp(-0.00368208 * clamped)) - 1);
+function rawCpToWinningChances(cp) {
+  const MULTIPLIER = -0.00368208; // https://github.com/lichess-org/lila/pull/11148
+  return clamp(2 / (1 + Math.exp(MULTIPLIER * cp)) - 1, -1, 1);
 }
 
 /**
- * Convert an evaluation object { evalCp, mate } into win% from White's perspective.
+ * Lichess open-source win probability formula (0..100 from White's perspective).
+ * Clamps cp to ±1000 for Accuracy, ACPL, and graph normalization (WinPercent.fromCentiPawns).
  */
-export function evalToWinPercent(evalCp, mate) {
+export function cpToWinPercent(cp) {
+  return 50 + 50 * rawCpToWinningChances(clamp(cp, -1000, 1000));
+}
+
+/**
+ * Convert an evaluation { evalCp, mate } into effective centipawns clamped to [-1000, 1000]
+ * from White's perspective, matching scalachess Eval.Cp.CEILING and WinPercent.fromMate.
+ *
+ * Lichess exports `mate: 0` when the side TO MOVE is checkmated (the opponent of `moverColor`):
+ * - If `moverColor === 'white'`, White delivered checkmate (White won: +1000).
+ * - If `moverColor === 'black'`, Black delivered checkmate (White lost: -1000).
+ * - If `moverColor` is omitted/invalid, perspective is ambiguous, so returns `null`
+ *   rather than silently assuming either side lost.
+ */
+function evalToEffectiveCp(evalCp, mate, moverColor = null) {
   if (typeof mate === 'number' && !Number.isNaN(mate)) {
-    if (mate === 0) return 50;
-    return mate > 0 ? 100 : 0;
+    if (mate === 0) {
+      if (moverColor === 'white') return 1000;
+      if (moverColor === 'black') return -1000;
+      return null;
+    }
+    return mate > 0 ? 1000 : -1000;
   }
   if (typeof evalCp === 'number' && !Number.isNaN(evalCp)) {
-    return cpToWinPercent(evalCp);
+    return clamp(evalCp, -1000, 1000);
+  }
+  return null;
+}
+
+/**
+ * Convert an evaluation { evalCp, mate } into win% (0..100) from White's perspective.
+ * Uses scalachess WinPercent.fromMate semantics (±1000 cp ceiling).
+ * Pass `moverColor` ('white' | 'black') when known so `mate: 0` reflects the winning side;
+ * returns `null` for `mate: 0` when `moverColor` is missing/invalid.
+ */
+export function evalToWinPercent(evalCp, mate, moverColor = null) {
+  if (mate === 0 && moverColor !== 'white' && moverColor !== 'black') {
+    return null;
+  }
+  const effectiveCp = evalToEffectiveCp(evalCp, mate, moverColor);
+  if (effectiveCp !== null) {
+    return cpToWinPercent(effectiveCp);
   }
   return 50;
 }
 
 /**
- * Lichess open-source per-move accuracy formula from win% drop.
+ * Lichess open-source per-move accuracy formula from win% before/after (AccuracyPercent.scala).
  */
 export function winDropToAccuracy(winBefore, winAfter) {
-  const drop = Math.max(0, winBefore - winAfter);
-  const raw = 103.1668 * Math.exp(-0.04354 * drop) - 3.1669;
-  return clamp(raw, 0, 100);
+  if (winAfter >= winBefore) return 100;
+  const drop = winBefore - winAfter;
+  const raw = 103.1668100711649 * Math.exp(-0.04354415386753951 * drop) - 3.166924740191411;
+  return clamp(raw + 1, 0, 100);
 }
 
 /**
  * Compute normalized chart value in [-1, 1] from White's perspective.
+ * Returns `null` when `mate === 0` is given without a valid `moverColor`.
  */
-export function evalToNormalized(evalCp, mate) {
-  const win = evalToWinPercent(evalCp, mate);
+export function evalToNormalized(evalCp, mate, moverColor = null) {
+  const win = evalToWinPercent(evalCp, mate, moverColor);
+  if (win === null) return null;
   return clamp((win - 50) / 50, -1, 1);
 }
 
@@ -70,20 +110,54 @@ export function formatEval(evalCp, mate) {
   return '–';
 }
 
+function standardDeviation(values) {
+  const mean = values.reduce((sum, v) => sum + v, 0) / values.length;
+  const variance = values.reduce((sum, v) => sum + (v - mean) ** 2, 0) / values.length;
+  return Math.sqrt(variance);
+}
+
 /**
  * Compute side summary stats (accuracy, acpl, inaccuracy, mistake, blunder)
  * from per-move White-perspective evaluations when Lichess summary fields are absent.
+ * Mirrors lila's AccuracyPercent.gameAccuracy and AccuracyCP.mean semantics.
  */
 function computeDerivedSideMetrics(evalSeries, color) {
   const isWhite = color === 'white';
   const moveAccuracies = [];
+  const moveWeights = [];
   const cpLosses = [];
   let inaccuracy = 0;
   let mistake = 0;
   let blunder = 0;
 
-  // Approximate Lichess win% thresholds for fallback classification.
-  const winDropsForWeights = [];
+  // Build White-perspective WinPercent list seeded with initial position (cp = 15).
+  // Missing evaluations remain `null` and are never coerced to 0 or 50.
+  const allWinPercents = [cpToWinPercent(INITIAL_EVAL_CP)];
+  for (let i = 0; i < evalSeries.length; i += 1) {
+    const entry = evalSeries[i];
+    const effectiveCp = evalToEffectiveCp(entry.evalCp, entry.mate, entry.color);
+    allWinPercents.push(effectiveCp !== null ? cpToWinPercent(effectiveCp) : null);
+  }
+
+  // Sliding-window volatility weights matching AccuracyPercent.scala:
+  // windowSize = ((cps.size - 1) / 10).squeeze(2, 8)
+  // windows = fill(min(windowSize, len) - 2, take(windowSize)) ::: sliding(windowSize)
+  const windowSize = clamp(Math.floor((allWinPercents.length - 1) / 10), 2, 8);
+  const padCount = Math.max(0, Math.min(windowSize, allWinPercents.length) - 2);
+  const windows = [];
+  if (allWinPercents.length >= windowSize) {
+    const firstWindow = allWinPercents.slice(0, windowSize);
+    for (let i = 0; i < padCount; i += 1) {
+      windows.push(firstWindow);
+    }
+    for (let i = 0; i + windowSize <= allWinPercents.length; i += 1) {
+      windows.push(allWinPercents.slice(i, i + windowSize));
+    }
+  }
+  const weights = windows.map((xs) => {
+    if (xs.some((v) => v === null)) return null;
+    return clamp(standardDeviation(xs), 0.5, 12);
+  });
 
   for (let i = 0; i < evalSeries.length; i += 1) {
     const entry = evalSeries[i];
@@ -94,45 +168,45 @@ function computeDerivedSideMetrics(evalSeries, color) {
     else if (entry.judgment === 'Blunder') blunder += 1;
 
     const prevEntry = i > 0 ? evalSeries[i - 1] : null;
-    const prevCp = prevEntry ? prevEntry.evalCp : INITIAL_EVAL_CP;
-    const prevMate = prevEntry ? prevEntry.mate : null;
+    const prevCpEffective = prevEntry
+      ? evalToEffectiveCp(prevEntry.evalCp, prevEntry.mate, prevEntry.color)
+      : clamp(INITIAL_EVAL_CP, -1000, 1000);
+    const currCpEffective = evalToEffectiveCp(entry.evalCp, entry.mate, entry.color);
 
-    if (
-      (entry.evalCp == null && entry.mate == null) ||
-      (prevCp == null && prevMate == null)
-    ) {
+    if (prevCpEffective === null || currCpEffective === null) {
       continue;
     }
 
-    const prevWinWhite = evalToWinPercent(prevCp, prevMate);
-    const currWinWhite = evalToWinPercent(entry.evalCp, entry.mate);
+    // Clamp individual evaluations to [-1000, 1000] BEFORE subtracting (AccuracyCP.scala);
+    // only floor the loss at 0, so a swing from +1000 to -1000 yields 2000 cp loss.
+    const cpLoss = isWhite ? prevCpEffective - currCpEffective : currCpEffective - prevCpEffective;
+    cpLosses.push(Math.max(0, cpLoss));
+
+    const prevWinWhite = allWinPercents[i];
+    const currWinWhite = allWinPercents[i + 1];
+    const weight = weights[i];
+    if (prevWinWhite === null || currWinWhite === null || weight == null) {
+      continue;
+    }
+
     const winBefore = isWhite ? prevWinWhite : 100 - prevWinWhite;
     const winAfter = isWhite ? currWinWhite : 100 - currWinWhite;
-
-    const acc = winDropToAccuracy(winBefore, winAfter);
-    moveAccuracies.push(acc);
-    winDropsForWeights.push(Math.abs(winBefore - winAfter));
-
-    // Centipawn loss clamped to [0, 1000].
-    const prevCpEffective = prevMate != null ? (prevMate > 0 ? 1000 : -1000) : clamp(prevCp, -1000, 1000);
-    const currCpEffective = entry.mate != null ? (entry.mate > 0 ? 1000 : -1000) : clamp(entry.evalCp, -1000, 1000);
-    const cpLoss = isWhite ? prevCpEffective - currCpEffective : currCpEffective - prevCpEffective;
-    cpLosses.push(clamp(cpLoss, 0, 1000));
+    moveAccuracies.push(winDropToAccuracy(winBefore, winAfter));
+    moveWeights.push(weight);
   }
 
   let accuracy = null;
   if (moveAccuracies.length > 0) {
-    // Volatility-weighted + harmonic mean blend (approximates Lichess AccuracyPercent).
-    const avg = moveAccuracies.reduce((a, b) => a + b, 0) / moveAccuracies.length;
+    // Mean of volatility-weighted mean (original un-floored accuracies) and harmonic mean
+    // (scalalib Maths.harmonicMean applies Math.max(1, v) to harmonic-mean inputs only).
     let wSum = 0;
     let wTotal = 0;
     for (let i = 0; i < moveAccuracies.length; i += 1) {
-      const weight = clamp(winDropsForWeights[i], 0.5, 12);
-      wSum += moveAccuracies[i] * weight;
-      wTotal += weight;
+      wSum += moveAccuracies[i] * moveWeights[i];
+      wTotal += moveWeights[i];
     }
-    const weighted = wTotal > 0 ? wSum / wTotal : avg;
-    const harmonicDenom = moveAccuracies.reduce((acc, v) => acc + 1 / Math.max(v, 5), 0);
+    const weighted = wSum / wTotal;
+    const harmonicDenom = moveAccuracies.reduce((acc, v) => acc + 1 / Math.max(1, v), 0);
     const harmonic = moveAccuracies.length / harmonicDenom;
     accuracy = Math.round(((weighted + harmonic) / 2) * 10) / 10;
     accuracy = clamp(accuracy, 0, 100);
@@ -147,13 +221,68 @@ function computeDerivedSideMetrics(evalSeries, color) {
 }
 
 /**
- * Derive judgment from win% drop when no explicit judgment is supplied.
+ * Derive move judgment from the immediately preceding and current position evaluations,
+ * mirroring lila's Advice.scala (CpAdvice + MateAdvice):
+ * - CpAdvice (both evals are cp): winning-chance delta 0.3 / 0.2 / 0.1 on [-1, 1] => 15% / 10% / 5%.
+ * - MateAdvice (from mover's POV, using raw unclamped cp):
+ *     MateCreated: prevPovCp < -999 => Inaccuracy, < -700 => Mistake, else Blunder.
+ *     MateLost:    currPovCp >  999 => Inaccuracy, >  700 => Mistake, else Blunder.
+ * Note: lila gates Advice on `info.hasVariation`; plain [%eval] PGN exports omit that flag.
  */
-function inferJudgmentFromWinDrop(winBefore, winAfter) {
-  const drop = winBefore - winAfter;
-  if (drop >= 20) return 'Blunder';
-  if (drop >= 10) return 'Mistake';
-  if (drop >= 5) return 'Inaccuracy';
+function inferJudgmentFromEvalTransition(prevCp, prevMate, currCp, currMate, color) {
+  const isWhite = color === 'white';
+  const prevIsMate = typeof prevMate === 'number' && !Number.isNaN(prevMate);
+  const currIsMate = typeof currMate === 'number' && !Number.isNaN(currMate);
+  const prevIsCp = !prevIsMate && typeof prevCp === 'number' && !Number.isNaN(prevCp);
+  const currIsCp = !currIsMate && typeof currCp === 'number' && !Number.isNaN(currCp);
+
+  if (prevIsCp && currIsCp) {
+    // Advice.scala CpAdvice uses raw winningChances(cp) (NOT ceiled to ±1000).
+    const delta =
+      (rawCpToWinningChances(currCp) - rawCpToWinningChances(prevCp)) * (isWhite ? -1 : 1);
+    if (delta >= 0.3) return 'Blunder';
+    if (delta >= 0.2) return 'Mistake';
+    if (delta >= 0.1) return 'Inaccuracy';
+    return null;
+  }
+
+  const toPov = (cp, mate, isAfterMoverMove) => {
+    if (typeof mate === 'number' && !Number.isNaN(mate)) {
+      if (mate === 0) return { kind: isAfterMoverMove ? 'mate_given' : 'mated' };
+      return { kind: 'mate', mate: isWhite ? mate : -mate };
+    }
+    if (typeof cp === 'number' && !Number.isNaN(cp)) {
+      return { kind: 'cp', cp: isWhite ? cp : -cp };
+    }
+    return null;
+  };
+
+  const prevPov = toPov(prevCp, prevMate, false);
+  const currPov = toPov(currCp, currMate, true);
+  if (!prevPov || !currPov) return null;
+
+  const isMateCreated =
+    prevPov.kind === 'cp' &&
+    ((currPov.kind === 'mate' && currPov.mate < 0) || currPov.kind === 'mated');
+  if (isMateCreated) {
+    if (prevPov.cp < -999) return 'Inaccuracy';
+    if (prevPov.cp < -700) return 'Mistake';
+    return 'Blunder';
+  }
+
+  const isMateLost =
+    prevPov.kind === 'mate' &&
+    prevPov.mate > 0 &&
+    (currPov.kind === 'cp' ||
+      (currPov.kind === 'mate' && currPov.mate < 0) ||
+      currPov.kind === 'mated');
+  if (isMateLost) {
+    const currPovCpOrZero = currPov.kind === 'cp' ? currPov.cp : 0;
+    if (currPovCpOrZero > 999) return 'Inaccuracy';
+    if (currPovCpOrZero > 700) return 'Mistake';
+    return 'Blunder';
+  }
+
   return null;
 }
 
@@ -895,6 +1024,9 @@ export function parseLichessGameJson(json, fallbackPgn = '') {
   const evalSeries = [];
   let prevCp = INITIAL_EVAL_CP;
   let prevMate = null;
+  let prevColor = null;
+  let prevHasEval = true;
+  let lastNorm = evalToNormalized(INITIAL_EVAL_CP, null);
 
   for (let i = 0; i < moves.length; i += 1) {
     const san = moves[i];
@@ -909,15 +1041,26 @@ export function parseLichessGameJson(json, fallbackPgn = '') {
     const hasEval = evalCp !== null || mate !== null;
 
     let judgment = item?.judgment?.name || null;
-    const prevEvalDisplay = formatEval(prevCp, prevMate);
+    const judgmentSource = judgment ? 'official' : 'none';
+    const prevEvalDisplay = prevHasEval ? formatEval(prevCp, prevMate) : '–';
     const displayEval = hasEval ? formatEval(evalCp, mate) : '–';
 
-    // Keep track of eval swing only when both sides exist.
-    const prevWinWhite = evalToWinPercent(prevCp, prevMate);
-    const currWinWhite = hasEval ? evalToWinPercent(evalCp, mate) : prevWinWhite;
-    const winBefore = color === 'white' ? prevWinWhite : 100 - prevWinWhite;
-    const winAfter = color === 'white' ? currWinWhite : 100 - currWinWhite;
-    const winDrop = hasEval ? Math.max(0, Math.round((winBefore - winAfter) * 10) / 10) : 0;
+    // Only compute winDrop against the immediately preceding position evaluation (never stale).
+    let winDrop = null;
+    if (hasEval && prevHasEval) {
+      const prevWinWhite = evalToWinPercent(prevCp, prevMate, prevColor);
+      const currWinWhite = evalToWinPercent(evalCp, mate, color);
+      if (prevWinWhite !== null && currWinWhite !== null) {
+        const winBefore = color === 'white' ? prevWinWhite : 100 - prevWinWhite;
+        const winAfter = color === 'white' ? currWinWhite : 100 - currWinWhite;
+        winDrop = Math.max(0, Math.round((winBefore - winAfter) * 10) / 10);
+      }
+    }
+
+    const currNorm = hasEval ? evalToNormalized(evalCp, mate, color) : null;
+    if (currNorm !== null) {
+      lastNorm = currNorm;
+    }
 
     evalSeries.push({
       ply,
@@ -929,8 +1072,9 @@ export function parseLichessGameJson(json, fallbackPgn = '') {
       ...(depth !== null ? { depth } : {}),
       prevDisplayEval: prevEvalDisplay,
       displayEval,
-      norm: hasEval ? evalToNormalized(evalCp, mate) : evalToNormalized(prevCp, prevMate),
+      norm: currNorm !== null ? currNorm : lastNorm,
       judgment,
+      judgmentSource,
       bestSan: extractBestSan(item),
       variation: item?.variation || null,
       comment: item?.judgment?.comment || null,
@@ -940,6 +1084,13 @@ export function parseLichessGameJson(json, fallbackPgn = '') {
     if (hasEval) {
       prevCp = evalCp;
       prevMate = mate;
+      prevColor = color;
+      prevHasEval = true;
+    } else {
+      prevCp = null;
+      prevMate = null;
+      prevColor = null;
+      prevHasEval = false;
     }
   }
 
@@ -1182,6 +1333,9 @@ export function parseLichessAnnotatedPgn(pgn, meta = {}) {
   let evalCount = 0;
   let prevCp = INITIAL_EVAL_CP;
   let prevMate = null;
+  let prevColor = null;
+  let prevHasEval = true;
+  let lastNorm = evalToNormalized(INITIAL_EVAL_CP, null);
   const evalSeries = [];
 
   for (let idx = 0; idx < entries.length; idx += 1) {
@@ -1190,14 +1344,32 @@ export function parseLichessAnnotatedPgn(pgn, meta = {}) {
     const hasEval = e.evalCp !== null || e.mate !== null;
     if (hasEval) evalCount += 1;
 
-    const prevWinWhite = evalToWinPercent(prevCp, prevMate);
-    const currWinWhite = hasEval ? evalToWinPercent(e.evalCp, e.mate) : prevWinWhite;
-    const winBefore = color === 'white' ? prevWinWhite : 100 - prevWinWhite;
-    const winAfter = color === 'white' ? currWinWhite : 100 - currWinWhite;
-    const winDrop = hasEval ? Math.max(0, Math.round((winBefore - winAfter) * 10) / 10) : 0;
+    // Only compute winDrop and infer judgments against the immediately preceding position eval.
+    let winDrop = null;
+    let inferredJudgment = null;
+    if (hasEval && prevHasEval) {
+      const prevWinWhite = evalToWinPercent(prevCp, prevMate, prevColor);
+      const currWinWhite = evalToWinPercent(e.evalCp, e.mate, color);
+      if (prevWinWhite !== null && currWinWhite !== null) {
+        const winBefore = color === 'white' ? prevWinWhite : 100 - prevWinWhite;
+        const winAfter = color === 'white' ? currWinWhite : 100 - currWinWhite;
+        winDrop = Math.max(0, Math.round((winBefore - winAfter) * 10) / 10);
+      }
+      inferredJudgment = inferJudgmentFromEvalTransition(
+        prevCp,
+        prevMate,
+        e.evalCp,
+        e.mate,
+        color
+      );
+    }
 
-    const judgment =
-      e.judgment || (hasEval ? inferJudgmentFromWinDrop(winBefore, winAfter) : null);
+    const judgment = e.judgment || inferredJudgment;
+    const judgmentSource = e.judgment ? 'official' : inferredJudgment ? 'inferred' : 'none';
+    const currNorm = hasEval ? evalToNormalized(e.evalCp, e.mate, color) : null;
+    if (currNorm !== null) {
+      lastNorm = currNorm;
+    }
 
     evalSeries.push({
       ply: idx + 1,
@@ -1206,10 +1378,11 @@ export function parseLichessAnnotatedPgn(pgn, meta = {}) {
       san: e.san,
       evalCp: e.evalCp,
       mate: e.mate,
-      prevDisplayEval: formatEval(prevCp, prevMate),
+      prevDisplayEval: prevHasEval ? formatEval(prevCp, prevMate) : '–',
       displayEval: hasEval ? formatEval(e.evalCp, e.mate) : '–',
-      norm: hasEval ? evalToNormalized(e.evalCp, e.mate) : evalToNormalized(prevCp, prevMate),
+      norm: currNorm !== null ? currNorm : lastNorm,
       judgment,
+      judgmentSource,
       bestSan: e.bestSan || null,
       variation: null,
       comment: e.rawComment ? e.rawComment.replace(/\[%[^\]]+\]/g, '').trim() || null : null,
@@ -1219,6 +1392,13 @@ export function parseLichessAnnotatedPgn(pgn, meta = {}) {
     if (hasEval) {
       prevCp = e.evalCp;
       prevMate = e.mate;
+      prevColor = color;
+      prevHasEval = true;
+    } else {
+      prevCp = null;
+      prevMate = null;
+      prevColor = null;
+      prevHasEval = false;
     }
   }
 
@@ -1288,7 +1468,8 @@ export function formatSummaryText(result, userColor = null) {
       const prefix = m.color === 'white' ? `${m.moveNumber}.` : `${m.moveNumber}...`;
       const glyph = m.judgment === 'Blunder' ? '??' : '?';
       const best = m.bestSan ? ` (Best: ${m.bestSan})` : '';
-      lines.push(`- ${prefix} ${m.san}${glyph} [${m.prevDisplayEval} → ${m.displayEval}]${best}`);
+      const inferredTag = m.judgmentSource === 'inferred' ? ' (inferred)' : '';
+      lines.push(`- ${prefix} ${m.san}${glyph}${inferredTag} [${m.prevDisplayEval} → ${m.displayEval}]${best}`);
     }
   }
   if (result.lichessUrl) {
